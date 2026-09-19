@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    @keyframes flashRed { 0%, 100% { background-color: rgba(127, 29, 29, 0.35); } 50% { background-color: rgba(239, 68, 68, 0.65); } }
+    @keyframes pulseGreen { 0% { background-color: rgba(16, 185, 129, 0.65); } 100% { background-color: rgba(6, 78, 59, 0.25); } }
+    @keyframes dash { to { stroke-dashoffset: -20; } }
+    @keyframes glow { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+    .row-flash { animation: flashRed 0.55s ease-in-out 4; }
+    .row-repaired-anim { animation: pulseGreen 1.6s ease-out 1; }
+    .edge-repair { stroke-dasharray: 6 4; animation: dash 0.9s linear infinite; }
+    .edge-drift { stroke-dasharray: 3 3; animation: dash 0.45s linear infinite; }
+    .node-audit { animation: glow 1s ease-in-out infinite; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    .scroll-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+    .scroll-thin::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+    .state-matched { background: rgba(6, 78, 59, 0.22); box-shadow: inset 4px 0 0 #10b981; }
+    .state-pending { box-shadow: inset 4px 0 0 #475569; }
+    .state-drift { background: rgba(127, 29, 29, 0.38); box-shadow: inset 4px 0 0 #ef4444; }
+    .state-auditing { background: rgba(120, 53, 15, 0.35); box-shadow: inset 4px 0 0 #f59e0b; }
+    .state-escalated { background: rgba(124, 45, 18, 0.35); box-shadow: inset 4px 0 0 #f97316; }
+    .kpi { background: linear-gradient(160deg, rgba(30, 41, 59, 0.9), rgba(15, 23, 42, 0.9)); }
+    input[type=range] { accent-color: #38bdf8; }
+  </style>
+</head>
+<body class="h-full bg-slate-950 text-slate-200 antialiased">
+  <div class="min-h-full flex flex-col">
+    <!-- Header -->
+    <header class="border-b border-slate-800 bg-slate-900/70 backdrop-blur sticky top-0 z-20">
+      <div class="max-w-[1800px] mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+        <div class="flex items-center gap-3 mr-auto">
+          <div class="w-9 h-9 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 flex items-center justify-center text-slate-950 font-black">Σ</div>
+          <div>
+            <h1 class="text-lg font-semibold leading-tight tracking-tight">{{ title }}</h1>
+            <p class="text-xs text-slate-400">Multi-party ledger discrepancy reconciliation · MCP · LangGraph · FastAPI WebSockets · transport: <span class="mono">{{ transport }}</span></p>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <select id="scenario" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-slate-200 focus:outline-none focus:ring-1 focus:ring-sky-500"></select>
+          <button id="inject" class="px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium transition disabled:opacity-40" title="Mint one transaction carrying the selected discrepancy scenario">Inject discrepancy</button>
+          <button id="pause" class="px-3 py-1.5 rounded bg-slate-700 hover:bg-slate-600 text-white font-medium transition disabled:opacity-40">Pause</button>
+          <label class="flex items-center gap-2 bg-slate-800 border border-slate-700 rounded px-2 py-1">
+            <span class="text-slate-400">tick</span>
+            <input id="tick" type="range" min="0.3" max="5" step="0.1" value="1.5" class="w-24" />
+            <span id="tickValue" class="mono w-10 text-right">1.5s</span>
+          </label>
+          <label class="flex items-center gap-1.5 text-slate-400 cursor-pointer select-none">
+            <input id="verbose" type="checkbox" class="accent-sky-500" /> verbose log
+          </label>
+          <div id="conn" class="flex items-center gap-1.5 px-2 py-1 rounded-full bg-slate-800 border border-slate-700">
+            <span id="connDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+            <span id="connText" class="text-slate-400">connecting</span>
+          </div>
+        </div>
+      </div>
+      <div id="toast" class="hidden max-w-[1800px] mx-auto px-4 pb-2 text-xs text-sky-300"></div>
+    </header>
+
+    <main class="max-w-[1800px] w-full mx-auto px-4 py-4 space-y-4 flex-1">
+      <!-- KPI tiles -->
+      <section class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+        <div class="kpi rounded-xl border border-slate-800 p-3">
+          <div class="text-[11px] uppercase tracking-wider text-slate-400">Unreconciled deltas</div>
+          <div id="kpi-unreconciled" class="text-3xl font-semibold mono text-rose-300 mt-1">0</div>
+          <div id="kpi-unreconciled-sub" class="text-[11px] text-slate-500 mt-1">0 open · 0 escalated</div>
+        </div>
+        <div class="kpi rounded-xl border border-slate-800 p-3">
+          <div class="text-[11px] uppercase tracking-wider text-slate-400">Active audits</div>
+          <div id="kpi-audits" class="text-3xl font-semibold mono text-amber-300 mt-1">0</div>
+          <div id="kpi-audits-sub" class="text-[11px] text-slate-500 mt-1">queue 0</div>
+        </div>
+        <div class="kpi rounded-xl border border-slate-800 p-3">
+          <div class="text-[11px] uppercase tracking-wider text-slate-400">Corrected balances</div>
+          <div id="kpi-corrected" class="text-3xl font-semibold mono text-emerald-300 mt-1">0</div>
+          <div id="kpi-corrected-sub" class="text-[11px] text-slate-500 mt-1">$0.00 corrected value</div>
+        </div>
+        <div class="kpi rounded-xl border border-slate-800 p-3">
+          <div class="text-[11px] uppercase tracking-wider text-slate-400">Flagged accounts</div>
+          <div id="kpi-flagged" class="text-3xl font-semibold mono text-orange-300 mt-1">0</div>
+          <div id="kpi-flagged-sub" class="text-[11px] text-slate-500 mt-1">0 escalated audits</div>
+        </div>
+        <div class="kpi rounded-xl border border-slate-800 p-3">
+          <div class="text-[11px] uppercase tracking-wider text-slate-400">Match rate</div>
+          <div id="kpi-match" class="text-3xl font-semibold mono text-sky-300 mt-1">100%</div>
+          <div id="kpi-match-sub" class="text-[11px] text-slate-500 mt-1">0 matched · 0 drifting</div>
+        </div>
+        <div class="kpi rounded-xl border border-slate-800 p-3">
+          <div class="text-[11px] uppercase tracking-wider text-slate-400">Transactions</div>
+          <div id="kpi-tx" class="text-3xl font-semibold mono text-slate-100 mt-1">0</div>
+          <div id="kpi-tx-sub" class="text-[11px] text-slate-500 mt-1">0 repaired · 0 injected</div>
+        </div>
+      </section>
+
+      <!-- Stream strip -->
+      <section class="grid md:grid-cols-3 gap-3">
+        {% for s in streams %}
+        <div class="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-2.5 flex items-center justify-between" data-stream="{{ s.stream }}">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full lane-dot"></span>
+            <div>
+              <div class="text-sm font-medium">{{ s.label }}</div>
+              <div class="text-[11px] text-slate-500">MCP stream <span class="mono">{{ s.stream }}</span></div>
+            </div>
+          </div>
+          <div class="text-right">
+            <div class="mono text-sm"><span class="stream-entries">0</span> <span class="text-slate-500 text-[11px]">entries</span></div>
+            <div class="text-[11px] text-slate-500">watermark <span class="mono stream-watermark">0</span></div>
+          </div>
+        </div>
+        {% endfor %}
+      </section>
+
+      <!-- Grid + map -->
+      <section class="grid xl:grid-cols-3 gap-4">
+        <div class="xl:col-span-2 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col min-h-[420px]">
+          <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+            <h2 class="text-sm font-semibold">Live ledger comparison grid</h2>
+            <div class="flex gap-3 text-[11px] text-slate-400">
+              <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block"></i>matched</span>
+              <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-sm bg-slate-500 inline-block"></i>pending</span>
+              <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-sm bg-red-500 inline-block"></i>drift</span>
+              <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block"></i>auditing</span>
+              <span class="flex items-center gap-1"><i class="w-2.5 h-2.5 rounded-sm bg-orange-500 inline-block"></i>escalated</span>
+            </div>
+          </div>
+          <div class="overflow-auto scroll-thin max-h-[640px]">
+            <table class="w-full text-left text-xs">
+              <thead class="sticky top-0 bg-slate-900 text-[10px] uppercase tracking-wider text-slate-400">
+                <tr>
+                  <th class="px-3 py-2 font-medium">Transaction</th>
+                  <th class="px-3 py-2 font-medium text-sky-300">Internal orders</th>
+                  <th class="px-3 py-2 font-medium text-violet-300">Stripe gateway</th>
+                  <th class="px-3 py-2 font-medium text-emerald-300">Bank clearing</th>
+                  <th class="px-3 py-2 font-medium">Δ amounts</th>
+                  <th class="px-3 py-2 font-medium">Timing</th>
+                  <th class="px-3 py-2 font-medium">State</th>
+                </tr>
+              </thead>
+              <tbody id="grid" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+            <div id="gridEmpty" class="p-8 text-center text-slate-500 text-sm">Waiting for transactions…</div>
+          </div>
+        </div>
+
+        <div class="space-y-4">
+          <div class="rounded-xl border border-slate-800 bg-slate-900/60">
+            <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+              <h2 class="text-sm font-semibold">Ledger matching map</h2>
+              <span class="text-[11px] text-slate-500">last 14 transactions</span>
+            </div>
+            <div id="map" class="p-2"></div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+            <h2 class="text-sm font-semibold mb-2">Reconciliation trend</h2>
+            <div class="h-44"><canvas id="trendChart"></canvas></div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+            <h2 class="text-sm font-semibold mb-2">Diagnoses (settled root causes)</h2>
+            <div class="h-44"><canvas id="kindChart"></canvas></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Log + audits -->
+      <section class="grid xl:grid-cols-3 gap-4">
+        <div class="xl:col-span-2 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col">
+          <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+            <h2 class="text-sm font-semibold">System ledger log</h2>
+            <span id="logCount" class="text-[11px] text-slate-500">0 events</span>
+          </div>
+          <div id="log" class="mono text-[11px] leading-5 p-3 h-80 overflow-auto scroll-thin"></div>
+        </div>
+        <div class="space-y-4">
+          <div class="rounded-xl border border-slate-800 bg-slate-900/60">
+            <div class="px-4 py-2.5 border-b border-slate-800"><h2 class="text-sm font-semibold">Active audits</h2></div>
+            <div id="audits" class="p-3 text-xs space-y-2 max-h-40 overflow-auto scroll-thin"><div class="text-slate-500">No audits in flight.</div></div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-900/60">
+            <div class="px-4 py-2.5 border-b border-slate-800"><h2 class="text-sm font-semibold">Flagged accounts</h2></div>
+            <div id="flagged" class="p-3 text-xs space-y-2 max-h-40 overflow-auto scroll-thin"><div class="text-slate-500">No accounts flagged.</div></div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-900/60">
+            <div class="px-4 py-2.5 border-b border-slate-800"><h2 class="text-sm font-semibold">Mesh health</h2></div>
+            <div id="health" class="p-3 text-xs grid grid-cols-2 gap-y-1 text-slate-400"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="border-t border-slate-800 text-[11px] text-slate-500 px-4 py-2 text-center">
+      Streams are polled from the MCP financial server; discrepancies are settled by the LangGraph clearinghouse (isolate → investigate → adjudicate → settle → verify).
+    </footer>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+  const STREAMS = ['internal', 'stripe', 'bank'];
+  const LANE = { internal: '#38bdf8', stripe: '#a78bfa', bank: '#34d399' };
+  const LANE_LABEL = { internal: 'Internal', stripe: 'Stripe', bank: 'Bank' };
+  const MAX_ROWS = 60, MAX_LOG = 300, MAX_MAP = 14, MAX_POINTS = 90;
+  const S = {
+    rows: new Map(), order: [], metrics: {}, summary: {}, sla: { stripe: 4, bank: 8 },
+    injected: new Map(), verbose: false, paused: false, ws: null, logCount: 0, lastPoint: 0,
+    series: { labels: [], open: [], audits: [], corrected: [] }, health: {},
+  };
+  const $ = (id) => document.getElementById(id);
+
+  // ---------------------------------------------------------------- helpers
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  function fmtMoney(v) {
+    if (v === null || v === undefined || v === '') return '·';
+    const n = Number(v); if (Number.isNaN(n)) return esc(v);
+    return (n < 0 ? '-' : '') + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function fmtClock(t) {
+    if (!t) return '';
+    const d = typeof t === 'number' ? new Date(t) : new Date(t);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('en-GB', { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0').slice(0, 1);
+  }
+  function fmtSec(v) { return (v === null || v === undefined) ? '·' : (Math.round(v * 10) / 10).toFixed(1) + 's'; }
+  function shortTx(tx) { return tx ? tx.replace('TXN-', '') : ''; }
+  function statusChip(status) {
+    const s = String(status || '');
+    let cls = 'bg-slate-700 text-slate-300';
+    if (['captured', 'succeeded', 'settled', 'reconciled', 'reconstructed', 'in_transit'].includes(s)) cls = 'bg-emerald-900/60 text-emerald-300';
+    else if (['authorized', 'pending', 'processing', 'created'].includes(s)) cls = 'bg-slate-700 text-slate-300';
+    else if (['refunded', 'returned'].includes(s)) cls = 'bg-violet-900/60 text-violet-300';
+    else if (['failed', 'rejected', 'cancelled'].includes(s)) cls = 'bg-red-900/60 text-red-300';
+    else if (s === 'voided') cls = 'bg-slate-800 text-slate-500 line-through';
+    return `<span class="px-1.5 py-0.5 rounded ${cls} text-[10px] uppercase tracking-wide">${esc(s)}</span>`;
+  }
+  const STATE_BADGE = {
+    matched: ['MATCHED', 'bg-emerald-600 text-white'], pending: ['PENDING', 'bg-slate-600 text-slate-100'],
+    drift: ['DRIFT', 'bg-red-600 text-white'], auditing: ['AUDITING', 'bg-amber-500 text-slate-950'],
+    escalated: ['ESCALATED', 'bg-orange-600 text-white'],
+  };
+  function showToast(text, isError) {
+    const t = $('toast'); t.textContent = text; t.className = 'max-w-[1800px] mx-auto px-4 pb-2 text-xs ' + (isError ? 'text-rose-300' : 'text-sky-300');
+    clearTimeout(showToast.timer); showToast.timer = setTimeout(() => t.classList.add('hidden'), 4000);
+  }
+
+  // ------------------------------------------------------------------- grid
+  function cellHTML(cell, stream, row) {
+    if (!cell) {
+      const pending = (row.pending || []).includes(stream);
+      const ackFail = (row.issues || []).some((i) => i.stream === stream && (i.kind === 'MISSING_ENTRY' || i.kind === 'DELAYED_ENTRY'));
+      return `<div class="text-[11px] italic ${ackFail ? 'text-red-400' : 'text-slate-500'}">${ackFail ? 'missing beyond SLA' : (pending ? 'awaiting…' : 'no entry')}</div>`;
+    }
+    const tags = [];
+    if (cell.origin === 'reconciliation_adjustment') tags.push('<span class="ml-1 px-1 rounded bg-sky-900/70 text-sky-300 text-[9px] uppercase">reconciling item</span>');
+    else if (cell.adjusted) tags.push('<span class="ml-1 px-1 rounded bg-sky-900/70 text-sky-300 text-[9px] uppercase">adjusted</span>');
+    if (cell.entry_count > 1) tags.push(`<span class="ml-1 px-1 rounded bg-red-900/70 text-red-300 text-[9px]">×${cell.entry_count}</span>`);
+    if (cell.voided_count > 0) tags.push(`<span class="ml-1 text-[9px] text-slate-500">${cell.voided_count} voided</span>`);
+    const mismatchMerchant = cell.merchant_code && row.merchant_code && cell.merchant_code !== row.merchant_code;
+    return `<div class="mono text-[13px] text-slate-100">${fmtMoney(cell.amount)}</div>
+      <div class="mt-0.5">${statusChip(cell.status)}${tags.join('')}</div>
+      <div class="text-[10px] text-slate-500 mono mt-0.5">${fmtClock(cell.effective_timestamp || cell.timestamp)}${mismatchMerchant ? ` <span class="text-orange-400">${esc(cell.merchant_code)}</span>` : ''}</div>`;
+  }
+  function deltaHTML(row) {
+    const d = row.deltas || {};
+    const line = (label, v) => {
+      if (v === null || v === undefined) return `<div class="text-slate-600">${label} ·</div>`;
+      const n = Number(v); const cls = n === 0 ? 'text-emerald-400' : 'text-red-400 font-semibold';
+      return `<div class="${cls}">${label} ${n === 0 ? '0.00' : fmtMoney(v)}</div>`;
+    };
+    return `<div class="mono text-[11px] space-y-0.5">${line('I−S', d.internal_stripe)}${line('S−B', d.stripe_bank)}</div>`;
+  }
+  function timingHTML(row) {
+    const t = row.timing || {};
+    const lat = (label, v, sla) => {
+      if (v === null || v === undefined) return `<div class="text-slate-600">${label} ·</div>`;
+      const cls = v < -1 ? 'text-orange-400 font-semibold' : v > sla ? 'text-red-400 font-semibold' : 'text-slate-300';
+      return `<div class="${cls}">${label} ${fmtSec(v)}</div>`;
+    };
+    return `<div class="mono text-[11px] space-y-0.5">${lat('capture', t.capture_latency, S.sla.stripe)}${lat('settle', t.settlement_latency, S.sla.bank)}<div class="text-slate-500">age ${fmtSec(row.age_seconds)}</div></div>`;
+  }
+  function stateHTML(row) {
+    const [label, cls] = STATE_BADGE[row.state] || STATE_BADGE.pending;
+    const kinds = [...new Set((row.issues || []).map((i) => i.kind))];
+    const injected = S.injected.get(row.transaction_id);
+    let extra = '';
+    if (row.state === 'matched' && row.repaired) extra = `<div class="text-[10px] text-emerald-300 mt-1">✔ repaired: ${esc(row.diagnosis || 'balanced')}</div>`;
+    else if (row.state === 'escalated') extra = `<div class="text-[10px] text-orange-300 mt-1">hold: ${esc(row.diagnosis || 'manual review')}</div>`;
+    else if (kinds.length) extra = `<div class="text-[10px] text-red-300 mt-1">${kinds.map(esc).join(', ')}</div>`;
+    if (row.state === 'auditing') extra += `<div class="text-[10px] text-amber-300">clearinghouse loop running…</div>`;
+    if (injected) extra += `<div class="text-[10px] text-slate-500">injected: ${esc(injected)}</div>`;
+    return `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-wide ${cls}">${label}</span>${extra}`;
+  }
+  function rowHTML(row) {
+    const c = row.cells || {};
+    return `<td class="px-3 py-2 align-top">
+        <div class="mono text-[12px] text-slate-100">${esc(row.transaction_id)}</div>
+        <div class="text-[10px] text-slate-400">${esc(row.merchant_code)}</div>
+        <div class="text-[10px] text-slate-600 mono">${fmtClock(row.first_seen_iso)}</div></td>
+      <td class="px-3 py-2 align-top">${cellHTML(c.internal, 'internal', row)}</td>
+      <td class="px-3 py-2 align-top">${cellHTML(c.stripe, 'stripe', row)}</td>
+      <td class="px-3 py-2 align-top">${cellHTML(c.bank, 'bank', row)}</td>
+      <td class="px-3 py-2 align-top">${deltaHTML(row)}</td>
+      <td class="px-3 py-2 align-top">${timingHTML(row)}</td>
+      <td class="px-3 py-2 align-top">${stateHTML(row)}</td>`;
+  }
+  function insertOrdered(tx, firstSeen) {
+    if (S.order.includes(tx)) return;
+    let idx = S.order.findIndex((other) => (S.rows.get(other) || {}).first_seen < firstSeen);
+    if (idx === -1) idx = S.order.length;
+    S.order.splice(idx, 0, tx);
+    const tbody = $('grid'); const tr = document.createElement('tr'); tr.id = 'row-' + tx; tr.dataset.tx = tx;
+    tbody.insertBefore(tr, tbody.children[idx] || null);
+    while (S.order.length > MAX_ROWS) {
+      const victim = S.order.pop(); const el = $('row-' + victim); if (el) el.remove();
+      S.rows.delete(victim);
+    }
+    $('gridEmpty').classList.add('hidden');
+  }
+  function upsertRow(incoming, transition) {
+    const prev = S.rows.get(incoming.transaction_id);
+    const row = prev ? Object.assign({}, prev, incoming) : incoming;
+    S.rows.set(row.transaction_id, row);
+    if (!S.order.includes(row.transaction_id)) {
+      if (S.order.length >= MAX_ROWS && S.order.every((tx) => (S.rows.get(tx) || {}).first_seen > row.first_seen)) { S.rows.delete(row.transaction_id); return; }
+      insertOrdered(row.transaction_id, row.first_seen);
+    }
+    const tr = $('row-' + row.transaction_id); if (!tr) return;
+    tr.innerHTML = rowHTML(row);
+    const prevState = prev ? prev.state : null;
+    tr.className = 'transition-colors duration-500 state-' + (row.state || 'pending');
+    if (transition === 'drift' || (prevState !== 'drift' && row.state === 'drift')) { tr.classList.add('row-flash'); }
+    if (transition === 'repaired' || ((prevState === 'drift' || prevState === 'auditing') && row.state === 'matched')) { tr.classList.add('row-repaired-anim'); }
+  }
+  function patchRow(tx, patch, transition) {
+    const row = S.rows.get(tx); if (!row) return;
+    upsertRow(Object.assign({}, row, patch), transition);
+  }
+
+  // -------------------------------------------------------------------- map
+  function renderMap() {
+    const rows = S.order.slice(0, MAX_MAP).map((tx) => S.rows.get(tx)).filter(Boolean);
+    const W = 640, laneX = [120, 320, 520], top = 36, gap = 26, H = top + Math.max(rows.length, 1) * gap + 10;
+    let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full" style="height:${Math.min(H, 420)}px" xmlns="http://www.w3.org/2000/svg">`;
+    STREAMS.forEach((s, i) => {
+      svg += `<text x="${laneX[i]}" y="16" text-anchor="middle" font-size="11" font-weight="600" fill="${LANE[s]}">${LANE_LABEL[s]}</text>`;
+      svg += `<line x1="${laneX[i]}" y1="24" x2="${laneX[i]}" y2="${H - 6}" stroke="#1e293b" stroke-width="1"/>`;
+    });
+    if (!rows.length) svg += `<text x="${W / 2}" y="${H / 2 + 10}" text-anchor="middle" font-size="11" fill="#475569">waiting for ledger entries…</text>`;
+    rows.forEach((row, i) => {
+      const y = top + i * gap; const c = row.cells || {};
+      const issueStreams = new Set((row.issues || []).map((it) => it.stream));
+      svg += `<text x="6" y="${y + 4}" font-size="10" font-family="monospace" fill="${row.state === 'drift' ? '#f87171' : row.state === 'escalated' ? '#fb923c' : '#94a3b8'}">${esc(shortTx(row.transaction_id))}</text>`;
+      const pairs = [['internal', 'stripe', 0, 1], ['stripe', 'bank', 1, 2]];
+      pairs.forEach(([a, b, ia, ib]) => {
+        const ca = c[a], cb = c[b];
+        const x1 = laneX[ia] + 8, x2 = laneX[ib] - 8;
+        if (!ca || !cb) { svg += `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="#334155" stroke-width="1.5" stroke-dasharray="2 4"/>`; return; }
+        let color = '#10b981', cls = '';
+        const mismatch = Number(ca.amount) !== Number(cb.amount) || issueStreams.has(a) || issueStreams.has(b);
+        if (row.state === 'auditing') { color = '#f59e0b'; cls = 'edge-drift'; }
+        else if (row.state === 'escalated') { color = '#f97316'; }
+        else if (row.state === 'drift' || mismatch) { color = '#ef4444'; cls = 'edge-drift'; }
+        else if (row.repaired && row.state === 'matched') { cls = 'edge-repair'; }
+        svg += `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="${color}" stroke-width="2" class="${cls}"/>`;
+      });
+      STREAMS.forEach((s, j) => {
+        const cell = c[s];
+        if (!cell) { svg += `<circle cx="${laneX[j]}" cy="${y}" r="6" fill="none" stroke="#475569" stroke-width="1.5" stroke-dasharray="2 2"/>`; return; }
+        const bad = issueStreams.has(s);
+        const fill = bad ? '#ef4444' : cell.origin === 'reconciliation_adjustment' ? '#0ea5e9' : LANE[s];
+        const cls = row.state === 'auditing' ? 'node-audit' : '';
+        svg += `<circle cx="${laneX[j]}" cy="${y}" r="6.5" fill="${fill}" stroke="#0f172a" stroke-width="1.5" class="${cls}"><title>${esc(s)} ${fmtMoney(cell.amount)} ${esc(cell.status)}</title></circle>`;
+        if (cell.entry_count > 1) svg += `<text x="${laneX[j] + 9}" y="${y - 5}" font-size="9" fill="#fca5a5">×${cell.entry_count}</text>`;
+        if (bad) svg += `<circle cx="${laneX[j]}" cy="${y}" r="10" fill="none" stroke="#ef4444" stroke-width="1" opacity="0.6"/>`;
+      });
+      svg += `<text x="${W - 4}" y="${y + 4}" text-anchor="end" font-size="9" fill="#64748b">${fmtMoney((c.internal || c.stripe || c.bank || {}).amount)}</text>`;
+    });
+    svg += '</svg>';
+    $('map').innerHTML = svg;
+  }
+
+  // ----------------------------------------------------------------- charts
+  let trendChart = null, kindChart = null;
+  function initCharts() {
+    if (typeof Chart === 'undefined') return;
+    const grid = { color: 'rgba(51,65,85,0.35)' }, ticks = { color: '#64748b', precision: 0 };
+    trendChart = new Chart($('trendChart'), {
+      type: 'line',
+      data: { labels: [], datasets: [
+        { label: 'Unreconciled deltas', data: [], borderColor: '#ef4444', backgroundColor: 'rgba(239,68,68,0.15)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 2 },
+        { label: 'Active audits', data: [], borderColor: '#f59e0b', tension: 0.3, pointRadius: 0, borderWidth: 2 },
+        { label: 'Adjustments posted', data: [], borderColor: '#10b981', tension: 0.3, pointRadius: 0, borderWidth: 2, yAxisID: 'y1' },
+      ] },
+      options: { animation: false, responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { labels: { color: '#94a3b8', boxWidth: 10, font: { size: 10 } } } },
+        scales: { x: { ticks: { color: '#64748b', maxTicksLimit: 6, font: { size: 9 } }, grid }, y: { beginAtZero: true, ticks, grid }, y1: { position: 'right', beginAtZero: true, ticks, grid: { drawOnChartArea: false } } } },
+    });
+    kindChart = new Chart($('kindChart'), {
+      type: 'doughnut',
+      data: { labels: [], datasets: [{ data: [], borderWidth: 0, backgroundColor: ['#38bdf8', '#a78bfa', '#34d399', '#f59e0b', '#f472b6', '#fb923c', '#facc15', '#22d3ee', '#c084fc', '#4ade80', '#f87171', '#94a3b8'] }] },
+      options: { animation: false, responsive: true, maintainAspectRatio: false, cutout: '62%', plugins: { legend: { position: 'right', labels: { color: '#94a3b8', boxWidth: 10, font: { size: 9 } } } } },
+    });
+  }
+  function pushPoint(force) {
+    const now = Date.now();
+    if (!force && now - S.lastPoint < 2000) return;
+    S.lastPoint = now;
+    const m = S.metrics || {}, s = S.summary || {};
+    const open = m.unreconciled_deltas !== undefined ? m.unreconciled_deltas : (s.drift || 0) + (s.auditing || 0) + (s.escalated || 0);
+    S.series.labels.push(new Date(now).toLocaleTimeString('en-GB', { hour12: false }));
+    S.series.open.push(open); S.series.audits.push(m.active_audits || 0); S.series.corrected.push(m.corrected_balances || 0);
+    for (const k of Object.keys(S.series)) while (S.series[k].length > MAX_POINTS) S.series[k].shift();
+    if (trendChart) {
+      trendChart.data.labels = S.series.labels;
+      trendChart.data.datasets[0].data = S.series.open; trendChart.data.datasets[1].data = S.series.audits; trendChart.data.datasets[2].data = S.series.corrected;
+      trendChart.update();
+    }
+    if (kindChart) {
+      const by = (m.by_diagnosis || {}); const entries = Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 12);
+      kindChart.data.labels = entries.map((e) => e[0]); kindChart.data.datasets[0].data = entries.map((e) => e[1]); kindChart.update();
+    }
+  }
+
+  // ------------------------------------------------------------- KPIs/panels
+  function renderKPIs() {
+    const m = S.metrics || {}, s = S.summary || {};
+    $('kpi-unreconciled').textContent = m.unreconciled_deltas ?? ((s.drift || 0) + (s.auditing || 0) + (s.escalated || 0));
+    $('kpi-unreconciled-sub').textContent = `${m.open_deltas ?? 0} open · ${m.escalated_deltas ?? 0} escalated · ${s.drift ?? 0} drifting rows`;
+    $('kpi-audits').textContent = m.active_audits ?? 0;
+    $('kpi-audits-sub').textContent = `queue ${m.queue_depth ?? s.queue_depth ?? 0} · ${m.audits_processed ?? 0} processed · ${m.correction_retries ?? 0} retries`;
+    $('kpi-corrected').textContent = m.corrected_balances ?? 0;
+    $('kpi-corrected-sub').textContent = `${fmtMoney(m.corrected_amount_total || 0)} corrected value · ${m.audits_verified ?? 0} verified`;
+    $('kpi-flagged').textContent = m.flagged_accounts ?? 0;
+    $('kpi-flagged-sub').textContent = `${m.audits_escalated ?? 0} escalated audits`;
+    $('kpi-match').textContent = (s.match_rate ?? 100) + '%';
+    $('kpi-match-sub').textContent = `${s.matched ?? 0} matched · ${s.drift ?? 0} drifting · ${s.pending ?? 0} pending`;
+    $('kpi-tx').textContent = s.total_rows ?? S.rows.size;
+    $('kpi-tx-sub').textContent = `${s.repaired ?? 0} repaired · ${S.health.injected ?? 0} injected`;
+    renderAudits(); renderFlagged(); renderHealth();
+  }
+  function renderAudits() {
+    const list = (S.metrics.active_audit_list || []);
+    const box = $('audits');
+    if (!list.length) { box.innerHTML = '<div class="text-slate-500">No audits in flight.</div>'; return; }
+    box.innerHTML = list.map((a) => `<div class="flex items-center justify-between gap-2 bg-slate-800/60 rounded px-2 py-1.5">
+      <div><div class="mono text-slate-100">${esc(a.transaction_id)}</div><div class="text-[10px] text-slate-400">${esc(a.kind)} · ${esc(a.stream)} · ${esc(a.merchant_code)}</div></div>
+      <div class="text-right"><div class="text-amber-300 uppercase text-[10px] tracking-wide">${esc(a.step || 'isolate')}</div><div class="text-[10px] text-slate-500">attempt ${a.attempt || 0}</div></div></div>`).join('');
+  }
+  function renderFlagged() {
+    const flags = Object.values(S.metrics.flagged || {});
+    const box = $('flagged');
+    if (!flags.length) { box.innerHTML = '<div class="text-slate-500">No accounts flagged.</div>'; return; }
+    box.innerHTML = flags.map((f) => `<div class="bg-slate-800/60 rounded px-2 py-1.5">
+      <div class="flex items-center justify-between"><span class="mono text-orange-300">${esc(f.merchant_code)}</span><span class="text-[10px] uppercase tracking-wide ${f.status === 'manual_review_hold' ? 'text-orange-400' : 'text-amber-300'}">${esc(f.status)}</span></div>
+      <div class="text-[10px] text-slate-400 mt-0.5">${(f.flags || []).map(esc).join(', ')} · ${f.count || 0} event(s)</div>
+      <div class="text-[10px] text-slate-500 truncate" title="${esc(f.last_reason)}">${esc(f.last_reason || '')}</div></div>`).join('');
+  }
+  function renderHealth() {
+    const h = S.health, m = S.metrics || {};
+    const rows = [
+      ['uptime', fmtSec(h.uptime || 0)], ['mcp calls', h.mcp_calls ?? 0], ['mcp avg latency', (h.mcp_latency ?? 0) + ' ms'],
+      ['detector cycles', S.summary.cycles ?? 0], ['graph batches', m.batches_run ?? 0], ['bus events', h.bus_events ?? 0],
+      ['simulated tx', h.transactions ?? 0], ['injected', h.injected ?? 0], ['adjustments rejected', h.rejected ?? 0],
+    ];
+    $('health').innerHTML = rows.map(([k, v]) => `<div class="text-slate-500">${k}</div><div class="mono text-slate-200 text-right">${esc(v)}</div>`).join('');
+  }
+  function renderStreams(sim) {
+    if (!sim) return;
+    document.querySelectorAll('[data-stream]').forEach((el) => {
+      const s = el.dataset.stream;
+      el.querySelector('.lane-dot').style.background = LANE[s];
+      const wm = (sim.watermarks || {})[s]; const en = (sim.entries || {})[s];
+      if (wm !== undefined) el.querySelector('.stream-watermark').textContent = wm;
+      if (en !== undefined) el.querySelector('.stream-entries').textContent = en;
+    });
+  }
+  function setHealthFromSim(sim) {
+    if (!sim) return;
+    S.health.transactions = sim.transactions; S.health.injected = sim.discrepancies_injected; S.health.rejected = sim.adjustments_rejected;
+    S.paused = !!sim.paused; $('pause').textContent = S.paused ? 'Resume' : 'Pause';
+    if (sim.tick_interval) { $('tick').value = sim.tick_interval; $('tickValue').textContent = Number(sim.tick_interval).toFixed(1) + 's'; }
+    renderStreams(sim);
+  }
+
+  // -------------------------------------------------------------------- log
+  const TYPE_COLOR = { discrepancy_flagged: 'text-red-400', audit_started: 'text-amber-400', audit_step: 'text-slate-400', adjustment_posted: 'text-sky-300', adjustment_rejected: 'text-orange-300', audit_verified: 'text-emerald-400', audit_escalated: 'text-orange-400', row_reconciled: 'text-emerald-300', simulation: 'text-fuchsia-300', transaction_created: 'text-slate-500', entry_delivered: 'text-slate-600', batch_report: 'text-sky-400', account_flagged: 'text-orange-300', metrics: 'text-slate-600', matrix_delta: 'text-slate-600', orchestrator_error: 'text-red-500' };
+  const LEVEL_COLOR = { debug: 'text-slate-500', info: 'text-slate-300', success: 'text-emerald-300', warn: 'text-amber-200', error: 'text-red-300' };
+  function appendLog(ev) {
+    if (ev.level === 'debug' && !S.verbose) return;
+    const box = $('log'); const el = document.createElement('div');
+    el.className = 'flex gap-2 border-b border-slate-800/50 ' + (LEVEL_COLOR[ev.level] || 'text-slate-300');
+    el.innerHTML = `<span class="text-slate-600 shrink-0">${fmtClock(ev.ts * 1000)}</span><span class="shrink-0 w-32 truncate uppercase text-[10px] tracking-wide ${TYPE_COLOR[ev.type] || 'text-slate-400'}">${esc(ev.type)}</span><span class="truncate" title="${esc(ev.message)}">${esc(ev.message || JSON.stringify(ev.payload).slice(0, 180))}</span>`;
+    box.prepend(el);
+    while (box.children.length > MAX_LOG) box.lastChild.remove();
+    S.logCount += 1; $('logCount').textContent = S.logCount + ' events';
+  }
+
+  // ----------------------------------------------------------------- events
+  function applySnapshot(p) {
+    S.rows.clear(); S.order = []; $('grid').innerHTML = ''; $('gridEmpty').classList.remove('hidden');
+    if (p.policy) { S.sla.stripe = p.policy.stripe_sla_seconds || 4; S.sla.bank = p.policy.bank_sla_seconds || 8; }
+    const sel = $('scenario');
+    if (p.scenarios && !sel.options.length) for (const [k, v] of Object.entries(p.scenarios)) { const o = document.createElement('option'); o.value = k; o.textContent = k; o.title = v; sel.appendChild(o); }
+    (p.rows || []).slice().reverse().forEach((r) => upsertRow(r));
+    S.summary = p.summary || {}; S.metrics = p.metrics || {};
+    S.health.uptime = p.uptime_seconds; S.health.mcp_calls = (p.mcp || {}).calls; S.health.mcp_latency = (p.mcp || {}).avg_latency_ms; S.health.bus_events = (p.bus || {}).published;
+    setHealthFromSim(p.simulation);
+    $('log').innerHTML = ''; S.logCount = 0; (p.log || []).forEach(appendLog);
+    renderKPIs(); renderMap(); pushPoint(true);
+  }
+  function handleEvent(ev) {
+    const p = ev.payload || {};
+    switch (ev.type) {
+      case 'matrix_delta':
+        (p.rows || []).forEach((r) => upsertRow(r));
+        if (p.summary) S.summary = p.summary;
+        if (p.watermarks) renderStreams({ watermarks: p.watermarks });
+        renderKPIs(); renderMap(); pushPoint(false); break;
+      case 'discrepancy_flagged':
+        if (p.row) upsertRow(Object.assign({}, p.row, { state: 'drift' }), 'drift'); else patchRow(p.transaction_id, { state: 'drift' }, 'drift');
+        renderMap(); break;
+      case 'audit_started': patchRow(p.transaction_id, { state: 'auditing', audit_active: true }); renderMap(); break;
+      case 'audit_verified': patchRow(p.transaction_id, { state: 'matched', repaired: true, audit_active: false, diagnosis: p.diagnosis, issues: [] }, 'repaired'); renderMap(); break;
+      case 'audit_escalated': patchRow(p.transaction_id, { state: 'escalated', audit_active: false, diagnosis: p.diagnosis }); renderMap(); break;
+      case 'row_reconciled': if (p.row) upsertRow(Object.assign({}, p.row, { state: 'matched' }), 'repaired'); renderMap(); break;
+      case 'metrics': S.metrics = p; renderKPIs(); pushPoint(false); break;
+      case 'batch_report': if (p.metrics) { S.metrics = p.metrics; renderKPIs(); pushPoint(true); } break;
+      case 'transaction_created': if (p.scenario) S.injected.set(p.transaction_id, p.scenario + '/' + (p.variant || '')); S.health.transactions = (S.health.transactions || 0) + 1; if (p.scenario) S.health.injected = (S.health.injected || 0) + 1; break;
+      case 'adjustment_rejected': S.health.rejected = (S.health.rejected || 0) + 1; break;
+      case 'simulation': if (p.paused !== undefined) { S.paused = !!p.paused; $('pause').textContent = S.paused ? 'Resume' : 'Pause'; } if (p.tick_interval) { $('tick').value = p.tick_interval; $('tickValue').textContent = Number(p.tick_interval).toFixed(1) + 's'; } break;
+      default: break;
+    }
+    appendLog(ev);
+  }
+
+  // --------------------------------------------------------------- websocket
+  function setConnected(on, text) {
+    $('connDot').className = 'w-2 h-2 rounded-full ' + (on ? 'bg-emerald-400' : 'bg-rose-500');
+    $('connText').textContent = text || (on ? 'live' : 'reconnecting');
+    ['inject', 'pause'].forEach((id) => { $(id).disabled = !on; });
+  }
+  let backoff = 1000;
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
+    S.ws = ws;
+    ws.onopen = () => { backoff = 1000; setConnected(true); };
+    ws.onmessage = (m) => {
+      let msg; try { msg = JSON.parse(m.data); } catch (e) { return; }
+      if (msg.type === 'snapshot') applySnapshot(msg.payload);
+      else if (msg.type === 'event') handleEvent(msg.event);
+      else if (msg.type === 'ack') { if (msg.ok) { const r = msg.result || {}; showToast(msg.command === 'inject' ? `Injected ${r.scenario} → ${r.transaction_id} (${r.variant})` : `Simulation ${r.action}: paused=${r.paused}, tick=${r.tick_interval}s`); } else showToast('Command failed: ' + msg.error, true); }
+      else if (msg.type === 'heartbeat') { S.health.uptime = (msg.payload || {}).uptime_seconds; renderHealth(); }
+    };
+    ws.onclose = () => { setConnected(false); setTimeout(connect, backoff); backoff = Math.min(backoff * 1.6, 10000); };
+    ws.onerror = () => { try { ws.close(); } catch (e) { /* ignore */ } };
+  }
+  function send(obj) { if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify(obj)); else showToast('Not connected', true); }
+
+  // --------------------------------------------------------------- controls
+  $('inject').addEventListener('click', () => send({ type: 'inject', scenario: $('scenario').value }));
+  $('pause').addEventListener('click', () => send({ type: 'control', action: S.paused ? 'resume' : 'pause' }));
+  let tickTimer = null;
+  $('tick').addEventListener('input', (e) => { $('tickValue').textContent = Number(e.target.value).toFixed(1) + 's'; clearTimeout(tickTimer); tickTimer = setTimeout(() => send({ type: 'control', action: 'set_tick', tick_interval: Number(e.target.value) }), 350); });
+  $('verbose').addEventListener('change', (e) => { S.verbose = e.target.checked; });
+  document.querySelectorAll('[data-stream]').forEach((el) => { el.querySelector('.lane-dot').style.background = LANE[el.dataset.stream]; });
+  setInterval(() => { S.rows.forEach((row) => { if (row.state === 'pending' || row.state === 'drift') { const el = $('row-' + row.transaction_id); if (el) el.children[5].innerHTML = timingHTML(Object.assign({}, row, { age_seconds: (row.age_seconds || 0) + 1 })); row.age_seconds = (row.age_seconds || 0) + 1; } }); pushPoint(false); }, 1000);
+
+  initCharts();
+  setConnected(false, 'connecting');
+  connect();
+})();
+</script>
+</body>
+</html>
