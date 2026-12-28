@@ -204,9 +204,10 @@
   const LANE = { internal: '#38bdf8', stripe: '#a78bfa', bank: '#34d399' };
   const LANE_LABEL = { internal: 'Internal', stripe: 'Stripe', bank: 'Bank' };
   const MAX_ROWS = 60, MAX_LOG = 300, MAX_MAP = 14, MAX_POINTS = 90;
+  const MIN_AUDIT_MS = 1000; // most audits finish within milliseconds: keep each one visible for at least this long
   const S = {
     rows: new Map(), order: [], metrics: {}, summary: {}, sla: { stripe: 4, bank: 8 },
-    injected: new Map(), verbose: false, paused: false, ws: null, logCount: 0, lastPoint: 0,
+    audits: new Map(), auditPeak: 0, injected: new Map(), verbose: false, paused: false, ws: null, logCount: 0, lastPoint: 0,
     series: { labels: [], open: [], audits: [], corrected: [] }, health: {},
   };
   const $ = (id) => document.getElementById(id);
@@ -411,7 +412,7 @@
     const m = S.metrics || {}, s = S.summary || {};
     const open = m.unreconciled_deltas !== undefined ? m.unreconciled_deltas : (s.drift || 0) + (s.auditing || 0) + (s.escalated || 0);
     S.series.labels.push(new Date(now).toLocaleTimeString('en-GB', { hour12: false }));
-    S.series.open.push(open); S.series.audits.push(m.active_audits || 0); S.series.corrected.push(m.corrected_balances || 0);
+    S.series.open.push(open); S.series.audits.push(S.auditPeak); S.auditPeak = S.audits.size; S.series.corrected.push(m.corrected_balances || 0);
     for (const k of Object.keys(S.series)) while (S.series[k].length > MAX_POINTS) S.series[k].shift();
     if (trendChart) {
       trendChart.data.labels = S.series.labels;
@@ -429,7 +430,6 @@
     const m = S.metrics || {}, s = S.summary || {};
     $('kpi-unreconciled').textContent = m.unreconciled_deltas ?? ((s.drift || 0) + (s.auditing || 0) + (s.escalated || 0));
     $('kpi-unreconciled-sub').textContent = `${m.open_deltas ?? 0} open · ${m.escalated_deltas ?? 0} escalated · ${s.drift ?? 0} drifting rows`;
-    $('kpi-audits').textContent = m.active_audits ?? 0;
     $('kpi-audits-sub').textContent = `queue ${m.queue_depth ?? s.queue_depth ?? 0} · ${m.audits_processed ?? 0} processed · ${m.correction_retries ?? 0} retries`;
     $('kpi-corrected').textContent = m.corrected_balances ?? 0;
     $('kpi-corrected-sub').textContent = `${fmtMoney(m.corrected_amount_total || 0)} corrected value · ${m.audits_verified ?? 0} verified`;
@@ -441,8 +441,23 @@
     $('kpi-tx-sub').textContent = `${s.repaired ?? 0} repaired · ${S.health.injected ?? 0} injected`;
     renderAudits(); renderFlagged(); renderHealth();
   }
+  function auditStarted(p) {
+    S.audits.set(p.transaction_id, { transaction_id: p.transaction_id, merchant_code: p.merchant_code, kind: p.kind, stream: p.stream, step: 'isolate', attempt: 0, shownAt: Date.now() });
+    renderAudits();
+  }
+  function auditStep(p) {
+    const a = S.audits.get(p.transaction_id); if (!a) return;
+    a.step = p.node; a.attempt = p.attempt; renderAudits();
+  }
+  function auditClosed(tx, outcome) {
+    const a = S.audits.get(tx); if (!a) return;
+    a.step = outcome; renderAudits();
+    setTimeout(() => { if (S.audits.get(tx) === a) { S.audits.delete(tx); renderAudits(); } }, Math.max(0, MIN_AUDIT_MS - (Date.now() - a.shownAt)));
+  }
   function renderAudits() {
-    const list = (S.metrics.active_audit_list || []);
+    const list = [...S.audits.values()];
+    S.auditPeak = Math.max(S.auditPeak, list.length);
+    $('kpi-audits').textContent = list.length;
     const box = $('audits');
     if (!list.length) { box.innerHTML = '<div class="text-slate-500">No audits in flight.</div>'; return; }
     box.innerHTML = list.map((a) => `<div class="flex items-center justify-between gap-2 bg-slate-800/60 rounded px-2 py-1.5">
@@ -506,6 +521,7 @@
     if (p.scenarios && !sel.options.length) for (const [k, v] of Object.entries(p.scenarios)) { const o = document.createElement('option'); o.value = k; o.textContent = k; o.title = v; sel.appendChild(o); }
     (p.rows || []).slice().reverse().forEach((r) => upsertRow(r));
     S.summary = p.summary || {}; S.metrics = p.metrics || {};
+    S.audits = new Map((S.metrics.active_audit_list || []).map((a) => [a.transaction_id, Object.assign({ shownAt: Date.now() }, a)]));
     S.health.uptime = p.uptime_seconds; S.health.mcp_calls = (p.mcp || {}).calls; S.health.mcp_latency = (p.mcp || {}).avg_latency_ms; S.health.bus_events = (p.bus || {}).published;
     setHealthFromSim(p.simulation);
     $('log').innerHTML = ''; S.logCount = 0; (p.log || []).forEach(appendLog);
@@ -522,11 +538,13 @@
       case 'discrepancy_flagged':
         if (p.row) upsertRow(Object.assign({}, p.row, { state: 'drift' }), 'drift'); else patchRow(p.transaction_id, { state: 'drift' }, 'drift');
         renderMap(); break;
-      case 'audit_started': patchRow(p.transaction_id, { state: 'auditing', audit_active: true }); renderMap(); break;
-      case 'audit_verified': patchRow(p.transaction_id, { state: 'matched', repaired: true, audit_active: false, diagnosis: p.diagnosis, issues: [] }, 'repaired'); renderMap(); break;
-      case 'audit_escalated': patchRow(p.transaction_id, { state: 'escalated', audit_active: false, diagnosis: p.diagnosis }); renderMap(); break;
+      case 'audit_step': auditStep(p); break;
+      case 'audit_started': auditStarted(p); patchRow(p.transaction_id, { state: 'auditing', audit_active: true }); renderMap(); break;
+      case 'audit_verified': auditClosed(p.transaction_id, 'verified'); patchRow(p.transaction_id, { state: 'matched', repaired: true, audit_active: false, diagnosis: p.diagnosis, issues: [] }, 'repaired'); renderMap(); break;
+      case 'audit_escalated': auditClosed(p.transaction_id, 'escalated'); patchRow(p.transaction_id, { state: 'escalated', audit_active: false, diagnosis: p.diagnosis }); renderMap(); break;
       case 'row_reconciled': if (p.row) upsertRow(Object.assign({}, p.row, { state: 'matched' }), 'repaired'); renderMap(); break;
       case 'metrics': S.metrics = p; renderKPIs(); pushPoint(false); break;
+      case 'orchestrator_error': (p.batch || []).forEach((tx) => auditClosed(tx, 'error')); break;
       case 'batch_report': if (p.metrics) { S.metrics = p.metrics; renderKPIs(); pushPoint(true); } break;
       case 'transaction_created': if (p.scenario) S.injected.set(p.transaction_id, p.scenario + '/' + (p.variant || '')); S.health.transactions = (S.health.transactions || 0) + 1; if (p.scenario) S.health.injected = (S.health.injected || 0) + 1; break;
       case 'adjustment_rejected': S.health.rejected = (S.health.rejected || 0) + 1; break;

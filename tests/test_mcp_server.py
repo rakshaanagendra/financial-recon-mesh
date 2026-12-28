@@ -19,6 +19,7 @@ EXPECTED_TOOLS = {
     "get_transaction",
     "query_ledger_history",
     "get_merchant_profile",
+    "get_order_notes",
     "list_merchant_transactions",
     "post_adjustment_entry",
     "simulation_stats",

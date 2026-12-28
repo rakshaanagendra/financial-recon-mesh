@@ -39,6 +39,7 @@ from app.models import (
     parse_iso,
     utc_iso,
 )
+from mesh.ai_detective import AIDetective
 from mesh.anomaly_detector import evaluate_transaction
 from mesh.event_bus import TelemetryBus
 from mesh.mcp_client import FinancialMCPClient, MCPToolError
@@ -551,6 +552,7 @@ class SettlementClearinghouse:
         on_audit_started: AuditCallback | None = None,
         on_audit_closed: AuditCallback | None = None,
         settle_delay: float = 0.0,
+        detective: AIDetective | None = None,
     ):
         self.client = client
         self.bus = bus
@@ -559,9 +561,24 @@ class SettlementClearinghouse:
         self.on_audit_started = on_audit_started
         self.on_audit_closed = on_audit_closed
         self.settle_delay = settle_delay
+        self.detective = detective
+        # Audits in flight right now. The graph state is only handed back once a whole
+        # batch has finished, by which time its own active_audits list is empty again.
+        self.live_audits: dict[str, dict[str, Any]] = {}
 
     # --------------------------------------------------------------- helpers
+    def _track_live(self, event_type: str, payload: dict[str, Any]) -> None:
+        tx = payload.get("transaction_id")
+        if event_type == "audit_started":
+            fields = {k: payload.get(k) for k in ("transaction_id", "merchant_code", "kind", "stream", "severity")}
+            self.live_audits[tx] = {**fields, "step": "isolate", "attempt": 0}
+        elif event_type == "audit_step" and tx in self.live_audits:
+            self.live_audits[tx].update(step=payload.get("node"), attempt=payload.get("attempt", 0))
+        elif event_type in ("audit_verified", "audit_escalated"):
+            self.live_audits.pop(tx, None)
+
     def _publish(self, event_type: str, payload: dict[str, Any], level: str = "info", message: str = "") -> None:
+        self._track_live(event_type, payload)
         if self.bus is not None:
             self.bus.publish(event_type, payload, level=level, message=message)
 
@@ -745,6 +762,73 @@ class SettlementClearinghouse:
             "evidence": evidence,
             "active_audits": audits,
             "audit_log": [self._step("adjudicate", state, message, level, ruling={k: ruling[k] for k in ("diagnosis", "source_of_truth", "rule", "confidence", "action")})],
+        }
+
+    async def ask_ai(self, state: dict[str, Any]) -> dict[str, Any]:
+        """The rules are stuck: let the AI look things up and suggest a fix.
+
+        The suggestion has already passed ``check_suggestion`` and the second AI when it gets here. With no
+        usable suggestion the ruling stays "escalate", so a person takes the case.
+        """
+        assert self.detective is not None
+        evidence = state.get("evidence") or {}
+        evaluation = Evaluation.model_validate(evidence["evaluation"])
+        tx = evaluation.transaction_id
+        merchant = (state.get("current") or {}).get("merchant_code")
+        started = self._step("ask_ai", state, f"AI {tx}: the rules are stuck, asking the AI detective")
+
+        def on_step(level: str, message: str, details: dict[str, Any]) -> None:
+            self._publish("ai_step", {"transaction_id": tx, "merchant_code": merchant, **details}, level, f"{tx}: {message}")
+
+        amounts = {k: v for k, v in evaluation.amounts.items() if v is not None}
+        result = await self.detective.investigate(tx, merchant, amounts, on_step)
+        if result["outcome"] == "fix":
+            # The AI takes a few seconds, so make sure nobody changed the records meanwhile.
+            view = await self.client.get_transaction(tx)
+            if evaluate_transaction(tx, view.get("streams") or {}, self.clock(), self.policy).amounts != evaluation.amounts:
+                result = {**result, "outcome": "failed", "reason": "the records changed while the AI was working"}
+
+        ruling = dict(state.get("ruling") or {})
+        metrics = self._metrics(state)
+        if result["outcome"] == "fix":
+            suggestion = result["suggestion"]
+            trusted, correct = suggestion["trusted_record"], money_str(amounts[suggestion["trusted_record"]])
+            adjustments = []
+            for stream in STREAM_ORDER:
+                if stream.value == trusted:
+                    continue
+                causes = ", ".join(f"{e['cause']} {e['amount']} (note {e['note_id']})" for e in suggestion["explanations"] if e["wrong_record"] == stream.value)
+                adjustments.append(
+                    _adj(stream, tx, amount=correct, reason=f"AI fix, checked: {causes}", resolves_kind=DiscrepancyKind.AMOUNT_MISMATCH.value, actor="ai-detective")
+                )
+            ruling.update(
+                action="settle",
+                diagnosis="AI_EXPLAINED_MISMATCH",
+                diagnoses=["AI_EXPLAINED_MISMATCH"],
+                source_of_truth=trusted,
+                rule="AI suggestion, checked by code and a second AI",
+                rules=["AI suggestion, checked by code and a second AI"],
+                rationale=result["reason"],
+                confidence=None,  # the check is pass or fail; an AI's own score would mean little
+                adjustments=adjustments,
+                planned_adjustments=len(adjustments),
+            )
+            self._bump(metrics, "ai_cases", "fixed")
+            level, message = "success", f"AI {tx}: suggestion accepted; {trusted} is right at {correct}"
+        else:
+            why = "the AI could not explain it" if result["outcome"] == "unsure" else "the AI could not be used"
+            ruling["rationale"] = f"{ruling.get('rationale', '')} {why[0].upper()}{why[1:]}: {result['reason']}".strip()
+            self._bump(metrics, "ai_cases", result["outcome"])
+            level, message = "warn", f"AI {tx}: {why} ({result['reason']}); passing it to a person"
+        ruling["ai"] = result
+        rulings = list(evidence.get("rulings") or []) + [{k: ruling.get(k) for k in ("diagnosis", "source_of_truth", "rule", "confidence", "action", "attempt")}]
+        finished = self._step("ask_ai", state, message, level, outcome=result["outcome"], lookups=result["lookups"])
+        return {
+            "ruling": ruling,
+            "evidence": {**evidence, "rulings": rulings},
+            "active_audits": self._update_audit(state, tx, step="ask_ai", ruling=ruling.get("diagnosis")),
+            "metrics": metrics,
+            "audit_log": [started, finished],
         }
 
     async def settle(self, state: dict[str, Any]) -> dict[str, Any]:

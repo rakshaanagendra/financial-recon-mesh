@@ -65,7 +65,7 @@ simulation engine ─► MCP financial server ─► MCP client (memory | stdio)
    correlated entries into all three streams with randomized delivery delays
    (Stripe 0.2–1.2s, bank 0.4–2.6s after that), simulating real-world latency.
 2. **Exposure over MCP** — `app/mcp_financial_server.py` wraps the engine in a
-   `FastMCP` server exposing 14 tools (see § MCP tool surface). `run.py`
+   `FastMCP` server exposing 15 tools (see § MCP tool surface). `run.py`
    connects to it either **in-memory** (real JSON-RPC framing without a
    subprocess — the default) or over **stdio** (a fully separate
    `python -m app.mcp_financial_server` process), via
@@ -134,7 +134,7 @@ simulation engine ─► MCP financial server ─► MCP client (memory | stdio)
   with backoff.
 - **Live, animated dashboard** (Tailwind + Chart.js + hand-rolled SVG) with
   WebSocket push, REST fallbacks, and operator controls.
-- **56 automated tests** spanning the engine, MCP round-trips, detector
+- **99 automated tests** spanning the engine, MCP round-trips, detector
   rules, every settlement scenario (including retry/escalation paths),
   dashboard REST/WebSocket behavior, and a full headless end-to-end pipeline
   run.
@@ -145,7 +145,7 @@ simulation engine ─► MCP financial server ─► MCP client (memory | stdio)
 | --- | --- | --- |
 | Language / runtime | Python 3.13, `asyncio` | Everything (simulation, detection, orchestration, web server) runs inside one event loop started by `run.py`. |
 | Agent orchestration | **LangGraph** (`langgraph>=1.2.0`, `langgraph-checkpoint>=4.0`) | `StateGraph` with conditional routing and an `InMemorySaver` checkpointer for a persistent thread. |
-| Tool protocol | **MCP** (`mcp>=1.30.0`, via `mcp.server.fastmcp.FastMCP`) | 14 tools + 1 resource; in-memory or stdio transport. |
+| Tool protocol | **MCP** (`mcp>=1.30.0`, via `mcp.server.fastmcp.FastMCP`) | 15 tools + 1 resource; in-memory or stdio transport. |
 | Web server | **FastAPI** (`fastapi>=0.116.0`) + **Uvicorn** (`uvicorn>=0.35.0`) | Embedded inside the same asyncio loop (`EmbeddedServer` subclass hands signal handling to `run.py`). |
 | Realtime transport | **WebSockets** (`websockets>=15.0`) | `/ws/telemetry`: full snapshot on connect, then live event stream + operator command channel. |
 | Data validation | **Pydantic v2** (`pydantic>=2.10`) | All cross-module DTOs (`Issue`, `Evaluation`, `Discrepancy`, `AdjustmentEntry`, `MerchantProfile`, `ReconciliationPolicy`). |
@@ -173,7 +173,7 @@ financial-recon-mesh/
 │   ├── ledgers.py                 LedgerSimulationEngine: the three change-feed ledgers, 8 discrepancy
 │   │                              injection scenarios, transaction generation, scheduled delivery, adjustment
 │   │                              application, per-transaction history log, pruning, control (pause/resume).
-│   └── mcp_financial_server.py    FastMCP server exposing the engine as 14 MCP tools + a ledger:// resource;
+│   └── mcp_financial_server.py    FastMCP server exposing the engine as 15 MCP tools + a ledger:// resource;
 │                                  embeddable (`create_server`) or standalone (`python -m app.mcp_financial_server`).
 ├── mesh/                          The reconciliation "mesh" — detection + agentic settlement.
 │   ├── event_bus.py               TelemetryBus: async pub/sub with a bounded ring buffer (600 events) so late
@@ -189,6 +189,8 @@ financial-recon-mesh/
 │   │                              investigate, adjudicate, settle, verify, escalate, close_audit) + the
 │   │                              business-rule book (adjudicate()/RULES) that assigns diagnosis, source of
 │   │                              truth, confidence and concrete adjustments per discrepancy kind.
+│   ├── ai_detective.py             The AI step: Groq connection, read-only lookups, plain-code check.
+│   ├── ai_checker.py               The second AI: do the notes really say that?
 │   └── graph.py                    StateGraph wiring (intake → triage → isolate → ... → report), routers,
 │                                  ReconciliationOrchestrator (batches discrepancies off the detector queue and
 │                                  drives the checkpointed graph).
@@ -196,7 +198,7 @@ financial-recon-mesh/
 │   ├── app.py                      FastAPI app factory: MeshContext (shared state), REST endpoints, WebSocket
 │                                  telemetry + operator command handling.
 │   └── templates/index.html        Single-page dashboard UI (Tailwind + Chart.js + inline SVG + vanilla JS).
-├── tests/                          56 tests across 6 files (see § Testing).
+├── tests/                          99 tests across 8 files (see § Testing).
 └── logs/                           Not version-controlled (see .gitignore). Populated by `--journal` (JSONL
                                   system ledger events) and ad hoc redirected stdout (e.g. validation_run.log
                                   from a sample run). Safe to delete at any time.
@@ -213,9 +215,32 @@ cd financial-recon-mesh
 pip install -r requirements.txt
 ```
 
-No environment variables, `.env` file, external database, or API keys are
-required — the entire system (including the "payment gateway" and "bank") is
-simulated in-process. There is no secrets configuration to set up.
+No API key is needed for the rules-only system: the "payment gateway" and
+"bank" are simulated in-process. To switch on the AI detective, copy
+`.env.example` to `.env` and put a Groq key in it. Git ignores `.env`.
+
+## AI detective (`mesh/ai_detective.py`)
+
+The rule book cannot solve a sale whose three amounts all differ. With a Groq key
+set, those cases go to an AI (`openai/gpt-oss-120b`) before a person:
+
+`adjudicate → ask_ai → settle → verify`, or `ask_ai → escalate`.
+
+1. The AI chooses what to read: notes on each record, the history, the fees.
+   All of its tools only read.
+2. It finishes with `suggest_fix` or `ask_a_person`.
+3. `check_suggestion()` (plain code) checks the numbers: every gap must be explained
+   exactly, by notes the AI read, that mention the amount.
+4. `NoteChecker` (`mesh/ai_checker.py`), a second AI, checks the meaning: does each
+   note really say what the first AI claims? It must copy the words that prove it, and
+   plain code checks that those words are in the note. A "no" goes back to the first AI.
+5. If either AI is unsure, slow, or unavailable, a person gets the case.
+
+Each step is published as an `ai_step` event: see the dashboard log, `/api/log`,
+or a `--journal` file. Use `THREE_WAY_CONFLICT` in the dashboard's scenario list to
+create a case. While the AI works on a case, other cases wait. Both AIs use the
+same model, so they can share a mistake. `python -m tests.tricky_notes` scores the
+checker on 30 tricky notes with the real AI (about 30 or more Groq requests).
 
 ## How to run
 
@@ -235,7 +260,7 @@ python run.py --headless --duration 20 --print-graph
 # Standalone MCP server for any MCP client (e.g. Claude Desktop, an MCP inspector)
 python -m app.mcp_financial_server
 
-# Run the test suite (56 tests, includes a real headless end-to-end run)
+# Run the test suite (99 tests, includes a real headless end-to-end run)
 python -m pytest
 ```
 
@@ -256,6 +281,9 @@ python -m pytest
 | `--heartbeat` | `10.0` | Seconds between periodic status log lines. |
 | `--journal` | none | Path to append non-debug telemetry events as JSONL (auto-creates parent directories). |
 | `--print-graph` | off | Print the LangGraph topology as Mermaid syntax at startup. |
+| `--ai` | `auto` | `auto` uses the AI when a Groq key is set; `off` runs the rules only. |
+| `--ai-model` | `openai/gpt-oss-120b` | Groq model name. |
+| `--ai-max-requests` | `80` | Most AI requests in one run. |
 | `--log-level` | `INFO` | Python logging level. |
 
 `run.py` also installs `SIGINT`/`SIGTERM`/`SIGBREAK` handlers for graceful
@@ -278,6 +306,7 @@ timestamp, merchant_code, status, origin, acknowledged[]`.
 | `get_stream_watermarks` | Latest sequence number per stream. |
 | `get_transaction` | Cross-ledger view of one transaction — every entry in all three streams, including voided ones. |
 | `query_ledger_history` | Historical audit-trail log for a transaction (order creation, webhooks, clearing postings, adjustments), optional stream filter and depth. |
+| `get_order_notes` | Free-text notes people left on one record of a sale. |
 | `get_merchant_profile` | Merchant fee schedule (processing %, fixed fee, FX %) used as a business rule input. |
 | `list_merchant_transactions` | Recent transactions of a merchant with per-stream summaries (for peer/frequency analysis). |
 | `post_adjustment_entry` | Book a programmatic correction: amend a live entry, void a specific entry, or create a reconciling entry; records which `resolves_kind` it settles. |
@@ -301,6 +330,7 @@ Plus one resource: `ledger://streams` (JSON stream/watermark summary).
 | `DUPLICATE_ENTRY` | Gateway webhook redelivered (idempotency replay), producing a duplicate live event. | 1.5 |
 | `SEQUENCE_ANOMALY` | Bank clearing timestamp precedes the gateway capture (simulated clock skew). | 1.0 |
 | `MERCHANT_CODE_MISMATCH` | Bank payout descriptor routed to the wrong merchant code. | 1.0 |
+| `THREE_WAY_CONFLICT` | All three amounts differ; the reason is only in the notes (sometimes nowhere). | on demand only |
 
 ### Detection rules (`mesh/anomaly_detector.py::evaluate_transaction`)
 
@@ -326,8 +356,9 @@ transaction:
    predecessor beyond `clock_skew_tolerance_seconds` is a `SEQUENCE_ANOMALY`.
 7. Checks **timing/latency** of native (non-reconstructed) entries against
    the configured SLA windows.
-8. Drops any issue whose kind is already present in that record's
-   `acknowledged[]` list (a waiver recorded by a prior adjustment).
+8. Drops a lateness issue (`TIMING_MISMATCH`) that a prior adjustment already
+   recorded in `acknowledged[]`. Every other kind is always compared again, so a
+   wrong correction cannot pass.
 
 ### Business-rule book (`mesh/settlement_node.py::RULES` / `adjudicate()`)
 
@@ -476,7 +507,7 @@ output (`-q`), no cache provider, deprecation/unraisable-exception warnings
 silenced.
 
 ```bash
-python -m pytest            # all 56 tests
+python -m pytest            # all 99 tests
 python -m pytest tests/test_graph.py -v
 ```
 

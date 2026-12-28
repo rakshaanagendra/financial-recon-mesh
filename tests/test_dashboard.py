@@ -42,7 +42,7 @@ def test_health_snapshot_and_metrics(http, ctx):
     snapshot = http.get("/api/snapshot").json()
     assert set(snapshot) >= {"rows", "summary", "metrics", "simulation", "log", "scenarios", "policy", "streams"}
     assert snapshot["simulation"]["transactions"] == 1
-    assert len(snapshot["scenarios"]) == 8
+    assert len(snapshot["scenarios"]) == 9
     metrics = http.get("/api/metrics").json()
     assert metrics["simulation"]["transactions"] == 1
     assert http.get("/api/matrix").json() == {"rows": [], "summary": {}}

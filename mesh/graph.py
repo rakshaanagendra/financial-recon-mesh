@@ -17,6 +17,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from app.models import SEVERITY_RANK, Discrepancy, ReconciliationPolicy, utc_iso
+from mesh.ai_detective import AIDetective
 from mesh.anomaly_detector import AnomalyDetector
 from mesh.event_bus import TelemetryBus
 from mesh.mcp_client import FinancialMCPClient
@@ -153,6 +154,14 @@ def route_after_adjudicate(state: ReconciliationState) -> str:
     return "verify"
 
 
+def route_after_adjudicate_with_ai(state: ReconciliationState) -> str:
+    """Same as above, but the one stuck case that has clues to read goes to the AI first."""
+    step = route_after_adjudicate(state)
+    if step == "escalate" and "THREE_WAY_AMOUNT_CONFLICT" in ((state.get("ruling") or {}).get("diagnoses") or []):
+        return "ask_ai"
+    return step
+
+
 def route_after_verify(state: ReconciliationState) -> str:
     outcome = (state.get("verification") or {}).get("outcome")
     if outcome == "verified":
@@ -192,7 +201,13 @@ def build_reconciliation_graph(
     graph.add_conditional_edges("triage", route_after_triage, {"isolate": "isolate", "report": "report"})
     graph.add_edge("isolate", "investigate")
     graph.add_edge("investigate", "adjudicate")
-    graph.add_conditional_edges("adjudicate", route_after_adjudicate, {"settle": "settle", "escalate": "escalate", "verify": "verify"})
+    after_adjudicate = {"settle": "settle", "escalate": "escalate", "verify": "verify"}
+    if getattr(clearinghouse, "detective", None) is not None:
+        graph.add_node("ask_ai", clearinghouse.ask_ai)
+        graph.add_conditional_edges("adjudicate", route_after_adjudicate_with_ai, {**after_adjudicate, "ask_ai": "ask_ai"})
+        graph.add_conditional_edges("ask_ai", route_after_adjudicate, {"settle": "settle", "escalate": "escalate"})
+    else:
+        graph.add_conditional_edges("adjudicate", route_after_adjudicate, after_adjudicate)
     graph.add_edge("settle", "verify")
     graph.add_conditional_edges("verify", route_after_verify, {"close_audit": "close_audit", "investigate": "investigate", "escalate": "escalate"})
     graph.add_conditional_edges("escalate", route_next, {"triage": "triage", "report": "report"})
@@ -229,6 +244,7 @@ class ReconciliationOrchestrator:
         clock: Callable[[], float] = time.time,
         settle_delay: float = 0.0,
         recursion_limit: int = 2000,
+        detective: AIDetective | None = None,
     ):
         self.client = client
         self.bus = bus
@@ -244,6 +260,7 @@ class ReconciliationOrchestrator:
             on_audit_started=detector.audit_started if detector else None,
             on_audit_closed=detector.audit_closed if detector else None,
             settle_delay=settle_delay,
+            detective=detective,
         )
         self.checkpointer = InMemorySaver()
         self.graph = build_reconciliation_graph(self.clearinghouse, checkpointer=self.checkpointer, bus=bus)
@@ -281,6 +298,7 @@ class ReconciliationOrchestrator:
                 raise
             except Exception as exc:
                 self.errors += 1
+                self.clearinghouse.live_audits.clear()
                 log.exception("reconciliation batch failed")
                 if self.bus is not None:
                     self.bus.publish("orchestrator_error", {"error": repr(exc), "batch": [d.transaction_id for d in batch]}, level="error", message=f"Reconciliation batch failed: {exc}")
@@ -316,6 +334,9 @@ class ReconciliationOrchestrator:
     def metrics(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         state = state if state is not None else self.state()
         summary = summarize_metrics(state)
+        live = [dict(a) for a in self.clearinghouse.live_audits.values()]
+        summary["active_audits"] = len(live)
+        summary["active_audit_list"] = live
         summary["batches_run"] = self.batches
         summary["discrepancies_processed"] = self.processed
         summary["orchestrator_errors"] = self.errors

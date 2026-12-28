@@ -154,6 +154,13 @@ def create_server(
         )
 
     @mcp.tool(
+        name="get_order_notes",
+        description="Free-text notes that people left on one record of a sale (source: 'internal' | 'stripe' | 'bank').",
+    )
+    async def get_order_notes(transaction_id: str, source: str) -> dict[str, Any]:
+        return engine.order_notes(transaction_id, as_stream(source))
+
+    @mcp.tool(
         name="get_merchant_profile",
         description="Merchant master data and fee schedule (processing %, fixed fee, FX conversion %) used as business rules for source-of-truth decisions.",
     )

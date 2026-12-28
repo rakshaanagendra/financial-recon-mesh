@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.ledgers import InjectionScenario
+from app.ledgers import InjectionScenario, LedgerSimulationEngine, SimulationConfig
 from app.models import DiscrepancyKind, ReconciliationPolicy, Stream
 from mesh.anomaly_detector import AnomalyDetector, evaluate_transaction
 
@@ -210,3 +210,14 @@ async def test_pending_rows_do_not_flag_within_sla(client, engine, clock, bus):
     engine.pump(clock())
     await detector.cycle()
     assert detector.summary()["matched"] == 1
+
+
+def test_a_wrong_correction_is_still_caught_by_the_final_check(clock):
+    """The old check skipped amounts once a record had an amount correction, right or wrong."""
+    engine = LedgerSimulationEngine(SimulationConfig(seed=7, discrepancy_rate=0.0, adjustment_reject_rate=0.0), clock=clock)
+    tx = engine.generate_transaction(now=clock())["transaction_id"]
+    clock.advance(5.0)
+    engine.pump(clock())
+    engine.apply_adjustment(Stream.INTERNAL, tx, reason="wrong fix", amount="1.00", resolves_kind="AMOUNT_MISMATCH")
+    ev = evaluate_transaction(tx, engine.get_transaction(tx)["streams"], clock())
+    assert kinds(ev) == {(DiscrepancyKind.AMOUNT_MISMATCH, Stream.INTERNAL)}

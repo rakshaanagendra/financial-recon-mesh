@@ -194,6 +194,9 @@ class FinancialMCPClient:
             args["stream"] = stream.value if isinstance(stream, Stream) else str(stream)
         return await self.call("query_ledger_history", **args)
 
+    async def get_order_notes(self, transaction_id: str, source: Stream | str) -> dict[str, Any]:
+        return await self.call("get_order_notes", transaction_id=transaction_id, source=source.value if isinstance(source, Stream) else str(source))
+
     async def get_merchant_profile(self, merchant_code: str) -> dict[str, Any]:
         return await self.call("get_merchant_profile", merchant_code=merchant_code)
 

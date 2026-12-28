@@ -22,6 +22,7 @@ def test_headless_pipeline_runs_without_crashes():
         "--poll", "0.2",
         "--heartbeat", "4",
         "--log-level", "WARNING",
+        "--ai", "off",
     ]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=90, env=env)

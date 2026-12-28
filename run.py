@@ -28,11 +28,14 @@ import webbrowser
 from typing import Any, Awaitable, Callable
 
 import uvicorn
+from dotenv import dotenv_values
 
 from app.ledgers import LedgerSimulationEngine, SimulationConfig
 from app.mcp_financial_server import create_server
 from app.models import ReconciliationPolicy
 from dashboard.app import MeshContext, create_app
+from mesh.ai_checker import NoteChecker
+from mesh.ai_detective import DEFAULT_MODEL, AIDetective, GroqChat
 from mesh.anomaly_detector import AnomalyDetector
 from mesh.event_bus import TelemetryBus
 from mesh.graph import ReconciliationOrchestrator, describe_graph
@@ -67,8 +70,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--heartbeat", type=float, default=10.0, help="seconds between status lines")
     parser.add_argument("--journal", default="", help="append non-debug telemetry events to this JSONL file")
     parser.add_argument("--print-graph", action="store_true", help="print the LangGraph topology (mermaid) at startup")
+    parser.add_argument("--ai", choices=["auto", "off"], default="auto", help="auto = use the Groq AI when GROQ_API_KEY is set in .env; off = rules only")
+    parser.add_argument("--ai-model", default=DEFAULT_MODEL, help="Groq model name")
+    parser.add_argument("--ai-max-requests", type=int, default=80, help="most AI requests in one run (protects the free daily limit)")
     parser.add_argument("--log-level", default="INFO")
     return parser.parse_args(argv)
+
+
+def groq_key() -> str:
+    """Read the key from .env (or the environment). It is never printed or passed on."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    return (dotenv_values(path).get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY") or "").strip()
 
 
 async def supervise(name: str, factory: Callable[[], Awaitable[Any]], stop: asyncio.Event, crashes: list[dict[str, Any]], max_restarts: int = 5) -> None:
@@ -190,6 +202,7 @@ def print_summary(summary: dict[str, Any]) -> None:
         f" corrected_balances     : {rec.get('corrected_balances', 0)} adjustments, value {rec.get('corrected_amount_total', '0.00')}",
         f" flagged_accounts       : {rec.get('flagged_accounts', 0)}",
         f" diagnoses              : {json.dumps(rec.get('by_diagnosis', {}), sort_keys=True)}",
+        f" AI cases               : {json.dumps(rec.get('ai_cases', {}), sort_keys=True)}",
         f" correction retries     : {rec.get('correction_retries', 0)}  (adjustments rejected transiently: {sim.get('adjustments_rejected', 0)})",
         f" mcp                    : {mcp.get('calls', 0)} calls, {mcp.get('errors', 0)} errors, avg {mcp.get('avg_latency_ms', 0)} ms over {mcp.get('transport')}",
         f" unhandled crashes      : {len(summary['crashes'])}",
@@ -214,7 +227,8 @@ async def main_async(args: argparse.Namespace) -> int:
         server_args = ["-m", "app.mcp_financial_server", "--tick", str(args.tick), "--discrepancy-rate", str(args.discrepancy_rate)]
         if args.seed is not None:
             server_args += ["--seed", str(args.seed)]
-        client = FinancialMCPClient.stdio(args=server_args, env={**os.environ, "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))})
+        inherited = {k: v for k, v in os.environ.items() if k != "GROQ_API_KEY"}
+        client = FinancialMCPClient.stdio(args=server_args, env={**inherited, "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))})
 
     stop = asyncio.Event()
     crashes: list[dict[str, Any]] = []
@@ -223,7 +237,11 @@ async def main_async(args: argparse.Namespace) -> int:
     async with client:
         log.info("MCP connected over %s transport: %d tools (%s)", client.transport, len(client.tool_names), ", ".join(client.tool_names))
         detector = AnomalyDetector(client, bus, policy=policy, poll_interval=args.poll)
-        orchestrator = ReconciliationOrchestrator(client, bus, detector, policy=policy)
+        key = groq_key() if args.ai == "auto" else ""
+        groq = GroqChat(key, model=args.ai_model, max_requests=args.ai_max_requests) if key else None  # shared, so both AIs count towards one limit
+        detective = AIDetective(groq, client, NoteChecker(groq)) if groq else None
+        log.info("AI detective: %s", f"on ({args.ai_model} on Groq, at most {args.ai_max_requests} requests this run)" if detective else "off, rules only")
+        orchestrator = ReconciliationOrchestrator(client, bus, detector, policy=policy, detective=detective)
         ctx = MeshContext(bus=bus, client=client, detector=detector, orchestrator=orchestrator, engine=engine, policy=policy, transport=args.transport)
         if args.print_graph:
             print(describe_graph(orchestrator.graph), flush=True)

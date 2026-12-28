@@ -61,6 +61,7 @@ class InjectionScenario(str, Enum):
     DUPLICATE_ENTRY = "DUPLICATE_ENTRY"
     SEQUENCE_ANOMALY = "SEQUENCE_ANOMALY"
     MERCHANT_CODE_MISMATCH = "MERCHANT_CODE_MISMATCH"
+    THREE_WAY_CONFLICT = "THREE_WAY_CONFLICT"
 
 
 SCENARIO_DESCRIPTIONS: dict[str, str] = {
@@ -72,6 +73,7 @@ SCENARIO_DESCRIPTIONS: dict[str, str] = {
     "DUPLICATE_ENTRY": "Gateway webhook redelivered (idempotency replay) producing a duplicate event",
     "SEQUENCE_ANOMALY": "Bank clearing timestamp precedes the gateway capture (clock skew)",
     "MERCHANT_CODE_MISMATCH": "Bank payout descriptor routed to the wrong merchant code",
+    "THREE_WAY_CONFLICT": "All three amounts differ; only the written notes can explain why (on demand, not in the random mix)",
 }
 
 DEFAULT_SCENARIO_WEIGHTS: dict[str, float] = {
@@ -262,6 +264,8 @@ class _TransactionPlan:
     stripe_missing: bool = False
     stripe_duplicate: bool = False
     bank_epoch_offset: float = 0.0
+    notes: list[tuple[Stream, str]] = field(default_factory=list)
+    true_amount: Decimal | None = None  # test answer key; None = the notes cannot explain it
 
 
 # --------------------------------------------------------------------------- #
@@ -286,6 +290,7 @@ class LedgerSimulationEngine:
         self.merchants: dict[str, MerchantProfile] = {m.merchant_code: m for m in self._merchant_list}
         self.streams: dict[Stream, LedgerStream] = {s: LedgerStream(s) for s in STREAM_ORDER}
         self.history: dict[str, list[dict[str, Any]]] = {}
+        self.notes: dict[str, list[dict[str, Any]]] = {}
         self.tx_index: dict[str, dict[str, Any]] = {}
         self.tx_order: list[str] = []
         self.adjustments: dict[str, AdjustmentEntry] = {}
@@ -513,7 +518,11 @@ class LedgerSimulationEngine:
             "scenario": scenario_enum.value if scenario_enum else None,
             "variant": variant,
             "order_ref": order_ref,
+            "true_amount": money_str(plan.true_amount) if plan.true_amount is not None else None,
         }
+        self.notes[tx_id] = [
+            {"note_id": f"N{i}", "source": source.value, "text": text} for i, (source, text) in enumerate(plan.notes, 1)
+        ]
         self.tx_order.append(tx_id)
         self.stats["transactions"] += 1
         if scenario_enum is not None:
@@ -571,9 +580,10 @@ class LedgerSimulationEngine:
             elif variant == "bank_short_settlement":
                 plan.bank_amount = money(net - money(rng.uniform(1, 25)))
             else:
-                plan.internal_amount = money(net + money(rng.uniform(3, 30)))
-                plan.bank_amount = money(net - money(rng.uniform(1, 20)))
+                return self._apply_three_way(plan, net, processing_fee)
             return variant
+        if scenario is InjectionScenario.THREE_WAY_CONFLICT:
+            return self._apply_three_way(plan, net, processing_fee)
         if scenario is InjectionScenario.STATUS_MISMATCH:
             variant = rng.choices(["capture_confirmation_lost", "refund_not_propagated"], weights=[3, 2], k=1)[0]
             if variant == "capture_confirmation_lost":
@@ -600,6 +610,87 @@ class LedgerSimulationEngine:
             plan.bank_merchant = rng.choice(others) if others else merchant.merchant_code
             return "payout_descriptor_misrouted"
         return None
+
+    def _apply_three_way(self, plan: _TransactionPlan, net: Decimal, processing_fee: Decimal) -> str:
+        """Make all three amounts differ for a real reason, and leave written notes about it.
+
+        Which record is right changes with the cause, so "always trust Stripe" does not work.
+        In the last cause the notes are no help and the honest answer is "I don't know".
+        """
+        rng = self.rng
+        refund = money(net * Decimal(str(round(rng.uniform(0.10, 0.45), 3))))
+        charge = max(Decimal("0.50"), money(net * Decimal(str(round(rng.uniform(0.03, 0.09), 3)))))
+        cause = rng.choices(["refund_not_booked", "refund_by_bank", "double_fee", "no_clue"], weights=[4, 3, 3, 2], k=1)[0]
+        bank_charge_note = rng.choice(
+            [
+                f"Handling charge of ${charge} taken from this incoming payment.",
+                f"Paid in after deducting our {charge} USD processing charge.",
+                f"Correspondent bank kept ${charge} on the way through.",
+            ]
+        )
+        if cause == "refund_not_booked":  # Stripe is right
+            truth = money(net - refund)
+            plan.stripe_amount, plan.bank_amount = truth, money(truth - charge)
+            plan.notes = [
+                (
+                    Stream.INTERNAL,
+                    rng.choice(
+                        [
+                            f"Customer returned one item, gave back ${refund} through Stripe. Order total not changed yet.",
+                            f"partial refund {refund} USD done in stripe - remember to update the order!!",
+                            f"Item arrived damaged. Agreed to refund ${refund} by card, still need to fix the order amount.",
+                        ]
+                    ),
+                ),
+                (Stream.STRIPE, f"Partial refund of ${refund} completed."),
+                (Stream.BANK, bank_charge_note),
+            ]
+        elif cause == "refund_by_bank":  # the bank is right
+            truth = money(net - refund)
+            typo = charge
+            plan.internal_amount, plan.bank_amount = money(truth - typo), truth
+            plan.notes = [
+                (
+                    Stream.INTERNAL,
+                    rng.choice(
+                        [
+                            f"Refunded ${refund} by bank transfer, not in Stripe. Order updated, but I typed the new total ${typo} too low.",
+                            f"card refund failed so sent {refund} USD from the bank instead. oops, order total keyed {typo} USD lower than it should be",
+                        ]
+                    ),
+                ),
+                (Stream.BANK, f"Transfer of ${refund} to customer, reference: refund."),
+            ]
+        elif cause == "double_fee":  # the shop is right
+            truth = net
+            if charge == processing_fee:
+                charge = money(charge + Decimal("0.07"))
+                bank_charge_note = f"Handling charge of ${charge} taken from this incoming payment."
+            plan.stripe_amount, plan.bank_amount = money(net - processing_fee), money(net - charge)
+            plan.notes = [
+                (
+                    Stream.STRIPE,
+                    rng.choice(
+                        [
+                            f"Known issue: the ${processing_fee} fee was taken twice on this payment. The extra one will be returned.",
+                            f"Support ticket: merchant charged the {processing_fee} USD fee two times by mistake.",
+                        ]
+                    ),
+                ),
+                (Stream.BANK, bank_charge_note),
+            ]
+        else:
+            truth = None
+            plan.internal_amount, plan.bank_amount = money(net + refund), money(net - charge)
+            plan.notes = [
+                (
+                    Stream.INTERNAL,
+                    rng.choice(["Customer asked for gift wrap.", "Customer asked if a $5.00 voucher still works. It had expired, not used."]),
+                ),
+                (Stream.BANK, "Standard payout, no remarks."),
+            ]
+        plan.true_amount = truth
+        return f"three_way_{cause}"
 
     # --------------------------------------------------------------- delivery
     def pump(self, now: float | None = None) -> list[LedgerRecord]:
@@ -913,6 +1004,11 @@ class LedgerSimulationEngine:
             "event_types": dict(Counter(e["event"] for e in events)),
         }
 
+    def order_notes(self, transaction_id: str, stream: Stream) -> dict[str, Any]:
+        """Free-text notes people left on one record of a sale."""
+        notes = [dict(n) for n in self.notes.get(transaction_id, []) if n["source"] == stream.value]
+        return {"transaction_id": transaction_id, "source": stream.value, "count": len(notes), "notes": notes}
+
     def merchant_profile(self, merchant_code: str) -> dict[str, Any]:
         profile = self.merchants.get(merchant_code)
         if profile is None:
@@ -1005,6 +1101,7 @@ class LedgerSimulationEngine:
         for tx in victims:
             self.tx_index.pop(tx, None)
             self.history.pop(tx, None)
+            self.notes.pop(tx, None)
             for ledger in self.streams.values():
                 ledger.remove_transaction(tx)
         for ledger in self.streams.values():

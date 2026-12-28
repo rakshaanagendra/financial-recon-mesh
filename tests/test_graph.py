@@ -187,6 +187,29 @@ async def test_orchestrator_run_loop_drains_queue(client, engine, clock, bus):
     assert detector.rows[tx].repaired
 
 
+async def test_active_audits_metric_is_live_while_a_problem_is_being_fixed(client, engine, clock, bus, monkeypatch):
+    detector = AnomalyDetector(client, bus, clock=clock, poll_interval=0.0)
+    orchestrator = ReconciliationOrchestrator(client, bus, detector, clock=clock)
+    tx = engine.generate_transaction(scenario=InjectionScenario.MISSING_FX_FEE, now=clock())["transaction_id"]
+    clock.advance(5.0)
+    engine.pump(clock())
+    await detector.cycle()
+    during = []
+    post = client.post_adjustment_entry
+
+    async def spy(*args, **kwargs):
+        during.append(orchestrator.metrics())
+        return await post(*args, **kwargs)
+
+    monkeypatch.setattr(client, "post_adjustment_entry", spy)
+    assert orchestrator.metrics()["active_audits"] == 0
+    await orchestrator.process([detector.queue.get_nowait()])
+    assert during[0]["active_audits"] == 1
+    assert during[0]["active_audit_list"][0]["transaction_id"] == tx
+    assert during[0]["active_audit_list"][0]["step"] == "adjudicate"
+    assert orchestrator.metrics()["active_audits"] == 0 and orchestrator.metrics()["active_audit_list"] == []
+
+
 def test_graph_topology_is_described():
     class _Dummy:
         async def isolate(self, s): return {}

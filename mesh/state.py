@@ -69,6 +69,7 @@ def initial_metrics() -> dict[str, Any]:
         "adjustments_posted": 0,
         "adjustments_failed": 0,
         "corrected_amount_total": "0.00",
+        "ai_cases": {},
         "by_kind": {},
         "by_diagnosis": {},
         "by_source_of_truth": {},

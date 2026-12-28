@@ -72,6 +72,9 @@ def pair_deltas(amounts: dict[Stream, Decimal]) -> dict[str, str | None]:
     }
 
 
+WAIVABLE_KINDS = frozenset({DiscrepancyKind.TIMING_MISMATCH})
+
+
 def evaluate_transaction(
     transaction_id: str,
     entries_by_stream: dict[str, list[dict[str, Any]]],
@@ -304,7 +307,10 @@ def evaluate_transaction(
                 )
 
     # -- acknowledged waivers --------------------------------------------------
-    issues = [i for i in issues if i.kind.value not in acknowledged[i.stream]]
+    # Only lateness may be waived: it already happened and cannot be corrected. Every other
+    # kind is fixed by changing a record, so it is always compared again. Otherwise a wrong
+    # correction would hide the very problem it failed to solve.
+    issues = [i for i in issues if i.kind not in WAIVABLE_KINDS or i.kind.value not in acknowledged[i.stream]]
 
     evaluation.issues = issues
     evaluation.primary = {s.value: primary[s] for s in STREAM_ORDER}
