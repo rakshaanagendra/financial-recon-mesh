@@ -1,6 +1,7 @@
 """The AI step, tested with a pretend AI so no key, internet or money is needed."""
 from __future__ import annotations
 
+import asyncio
 import json
 from decimal import Decimal
 
@@ -82,10 +83,10 @@ class AgreeingChecker:
 READ_ALL = [call("read_notes", record=r) for r in ("internal", "stripe", "bank")]
 
 
-async def run_case(engine, clock, bus, ai, checker=None):
+async def run_case(engine, clock, bus, ai, checker=None, quiet=0.0):
     async with FinancialMCPClient.in_memory(create_server(engine)) as client:
         detector = AnomalyDetector(client, bus, clock=clock, poll_interval=0.0)
-        orchestrator = ReconciliationOrchestrator(client, bus, detector, clock=clock, detective=AIDetective(ai, client, checker or AgreeingChecker()))
+        orchestrator = ReconciliationOrchestrator(client, bus, detector, clock=clock, detective=AIDetective(ai, client, checker or AgreeingChecker()), ai_quiet_seconds=quiet)
         await detector.cycle()
         return await orchestrator.process([detector.queue.get_nowait()])
 
@@ -122,6 +123,77 @@ async def test_ai_may_not_give_up_before_reading_every_note(clock, bus):
     state = await run_case(engine, clock, bus, ai)
     assert state["batch_outcomes"][0]["outcome"] == "verified"
     assert any("not read the notes of: bank" in str(m.get("content")) for m in ai.seen)
+
+
+# --- the amounts change while the AI is busy --------------------------------- #
+class LateAmounts(PretendAI):
+    """Changes the records just after the AI's nth answer."""
+
+    def __init__(self, engine, tx, changes, *replies):
+        super().__init__(*replies)
+        self.engine, self.tx, self.changes, self.calls = engine, tx, dict(changes), 0
+
+    async def chat(self, messages, tools):
+        self.calls += 1
+        reply = await super().chat(messages, tools)
+        set_amounts(self.engine, self.tx, self.changes.pop(self.calls, {}))
+        return reply
+
+
+def set_amounts(engine, tx, amounts):
+    for stream, amount in amounts.items():
+        record = engine.streams[Stream(stream)].records_for(tx)[0]
+        record.amount = Decimal(amount)
+        engine.streams[Stream(stream)].touch(record)
+
+
+async def test_amounts_that_match_in_the_end_close_the_case_without_a_flag(clock, bus):
+    engine, tx = make_case(clock, "three_way_refund_not_booked")
+    truth = Decimal(engine.tx_index[tx]["true_amount"])
+    ai = LateAmounts(engine, tx, {1: {"internal": truth, "bank": truth}}, *READ_ALL)
+    state = await run_case(engine, clock, bus, ai)
+    assert ai.calls == 1  # it stopped at once, with no request spent on old amounts
+    assert state["batch_outcomes"][0]["outcome"] == "verified" and state["corrected_balances"] == []
+    assert not state["flagged_accounts"] and state["unreconciled_deltas"] == []
+
+
+async def test_the_rules_go_first_after_a_change(clock, bus):
+    engine, tx = make_case(clock, "three_way_refund_not_booked")
+    truth = Decimal(engine.tx_index[tx]["true_amount"])
+    ai = LateAmounts(engine, tx, {2: {"internal": truth}}, *READ_ALL)
+    state = await run_case(engine, clock, bus, ai)
+    assert ai.calls == 2 and state["batch_outcomes"][0]["diagnosis"] == "BANK_SETTLEMENT_VARIANCE"
+    assert set(amounts_of(engine, tx).values()) == {truth} and not state["flagged_accounts"]
+
+
+async def test_ai_starts_again_with_the_new_amounts_and_an_old_answer_is_never_saved(clock, bus):
+    engine, tx = make_case(clock, "three_way_refund_not_booked")
+    right = {k: str(v) for k, v in amounts_of(engine, tx).items()}
+    good = right_answer(engine, tx, "three_way_refund_not_booked")
+    set_amounts(engine, tx, {"internal": Decimal(right["internal"]) + 7})
+    solve = [*READ_ALL, call("suggest_fix", **good)]
+    ai = LateAmounts(engine, tx, {4: {"internal": right["internal"]}}, *solve, *solve)
+    state = await run_case(engine, clock, bus, ai)
+    assert ai.calls == 8 and state["batch_outcomes"][0]["outcome"] == "verified"
+    assert state["metrics"]["ai_cases"] == {"restarted": 1, "fixed": 1} and state["metrics"]["correction_retries"] == 0
+
+
+async def test_amounts_that_never_stop_changing_go_to_a_person(clock, bus):
+    engine, tx = make_case(clock, "three_way_refund_not_booked")
+    start = amounts_of(engine, tx)["internal"]
+    ai = LateAmounts(engine, tx, {n: {"internal": start + n} for n in range(1, 9)}, *[READ_ALL[0]] * 8)
+    state = await run_case(engine, clock, bus, ai)
+    assert ai.calls == 4 and state["batch_outcomes"][0]["outcome"] == "escalated"
+    assert "kept changing" in state["unreconciled_deltas"][0]["escalation_reason"] and state["corrected_balances"] == []
+
+
+async def test_ai_is_not_asked_when_the_amounts_change_during_the_wait(clock, bus):
+    engine, tx = make_case(clock, "three_way_double_fee")
+    truth = Decimal(engine.tx_index[tx]["true_amount"])
+    asyncio.get_running_loop().call_later(0.1, set_amounts, engine, tx, {"stripe": truth, "bank": truth})
+    ai = PretendAI()
+    state = await run_case(engine, clock, bus, ai, quiet=0.5)
+    assert ai.seen == [] and state["batch_outcomes"][0]["outcome"] == "verified"
 
 
 async def test_refused_suggestion_goes_back_to_the_ai_with_the_problems(clock, bus):

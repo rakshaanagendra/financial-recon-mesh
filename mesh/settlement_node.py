@@ -95,6 +95,9 @@ def _adj(stream: Stream, tx: str, **fields: Any) -> dict[str, Any]:
     return {"stream": stream.value, "transaction_id": tx, **fields}
 
 
+MAX_AI_RESTARTS = 3  # how often one case may start again because its amounts changed
+
+
 def _rule_amount(issue: Issue, ev: Evaluation, primary: dict[Stream, dict[str, Any]], profile: dict[str, Any] | None, evidence: dict[str, Any], policy: ReconciliationPolicy) -> RuleOutcome:
     tx = ev.transaction_id
     amounts = {s: money(r["amount"]) for s, r in primary.items()}
@@ -553,6 +556,7 @@ class SettlementClearinghouse:
         on_audit_closed: AuditCallback | None = None,
         settle_delay: float = 0.0,
         detective: AIDetective | None = None,
+        ai_quiet_seconds: float = 5.0,
     ):
         self.client = client
         self.bus = bus
@@ -562,6 +566,7 @@ class SettlementClearinghouse:
         self.on_audit_closed = on_audit_closed
         self.settle_delay = settle_delay
         self.detective = detective
+        self.ai_quiet_seconds = ai_quiet_seconds
         # Audits in flight right now. The graph state is only handed back once a whole
         # batch has finished, by which time its own active_audits list is empty again.
         self.live_audits: dict[str, dict[str, Any]] = {}
@@ -764,32 +769,68 @@ class SettlementClearinghouse:
             "audit_log": [self._step("adjudicate", state, message, level, ruling={k: ruling[k] for k in ("diagnosis", "source_of_truth", "rule", "confidence", "action")})],
         }
 
+    async def _amounts_now(self, tx: str) -> dict[str, str | None]:
+        view = await self.client.get_transaction(tx)
+        return evaluate_transaction(tx, view.get("streams") or {}, self.clock(), self.policy).amounts
+
+    async def _amounts_stay_the_same(self, tx: str, amounts: dict[str, str | None]) -> bool:
+        """Watch the amounts for a few seconds. False as soon as one of them changes."""
+        left = self.ai_quiet_seconds
+        while left > 0:
+            await asyncio.sleep(min(1.0, left))
+            left -= 1.0
+            if await self._amounts_now(tx) != amounts:
+                return False
+        return True
+
     async def ask_ai(self, state: dict[str, Any]) -> dict[str, Any]:
         """The rules are stuck: let the AI look things up and suggest a fix.
 
         The suggestion has already passed ``check_suggestion`` and the second AI when it gets here. With no
         usable suggestion the ruling stays "escalate", so a person takes the case.
+
+        If an amount changes before the fix is saved, the case goes back to ``investigate``
+        and starts again with the new amounts, at most ``MAX_AI_RESTARTS`` times.
         """
         assert self.detective is not None
         evidence = state.get("evidence") or {}
         evaluation = Evaluation.model_validate(evidence["evaluation"])
         tx = evaluation.transaction_id
         merchant = (state.get("current") or {}).get("merchant_code")
-        started = self._step("ask_ai", state, f"AI {tx}: the rules are stuck, asking the AI detective")
+        wait = f" after {self.ai_quiet_seconds:g} seconds without changes" if self.ai_quiet_seconds > 0 else ""
+        started = self._step("ask_ai", state, f"AI {tx}: the rules are stuck, asking the AI detective{wait}")
 
         def on_step(level: str, message: str, details: dict[str, Any]) -> None:
             self._publish("ai_step", {"transaction_id": tx, "merchant_code": merchant, **details}, level, f"{tx}: {message}")
 
         amounts = {k: v for k, v in evaluation.amounts.items() if v is not None}
-        result = await self.detective.investigate(tx, merchant, amounts, on_step)
-        if result["outcome"] == "fix":
-            # The AI takes a few seconds, so make sure nobody changed the records meanwhile.
-            view = await self.client.get_transaction(tx)
-            if evaluate_transaction(tx, view.get("streams") or {}, self.clock(), self.policy).amounts != evaluation.amounts:
-                result = {**result, "outcome": "failed", "reason": "the records changed while the AI was working"}
+
+        async def still_same() -> bool:
+            return await self._amounts_now(tx) == evaluation.amounts
+
+        if await self._amounts_stay_the_same(tx, evaluation.amounts):
+            result = await self.detective.investigate(tx, merchant, amounts, on_step, still_same)
+        else:
+            result = {"outcome": "changed", "reason": "the amounts changed before the AI started", "lookups": []}
+        # Whatever the AI answered, it only counts for the amounts that it was given.
+        if result["outcome"] != "changed" and not await still_same():
+            result = {**result, "outcome": "changed", "reason": "the amounts changed while the AI was working"}
 
         ruling = dict(state.get("ruling") or {})
         metrics = self._metrics(state)
+        restarts = int(evidence.get("ai_restarts") or 0)
+        if result["outcome"] == "changed" and restarts < MAX_AI_RESTARTS:
+            self._bump(metrics, "ai_cases", "restarted")
+            again = self._step("ask_ai", state, f"AI {tx}: {result['reason']}; starting again with the new amounts", "warn", outcome="changed", lookups=result["lookups"])
+            return {
+                "ruling": {**ruling, "action": "recheck", "ai": result},
+                "evidence": {**evidence, "ai_restarts": restarts + 1},
+                "attempt": max(0, int(state.get("attempt") or 0) - 1),  # nothing was corrected, so this was not a try
+                "metrics": metrics,
+                "audit_log": [started, again],
+            }
+        if result["outcome"] == "changed":
+            result = {**result, "outcome": "failed", "reason": f"the amounts kept changing, {restarts + 1} times in all"}
         if result["outcome"] == "fix":
             suggestion = result["suggestion"]
             trusted, correct = suggestion["trusted_record"], money_str(amounts[suggestion["trusted_record"]])

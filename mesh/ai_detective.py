@@ -20,7 +20,7 @@ import json
 import logging
 import re
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, NamedTuple, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -39,6 +39,10 @@ DEFAULT_MODEL = "openai/gpt-oss-120b"
 
 class AIUnavailable(RuntimeError):
     """The AI could not be used (no answer, limit reached, bad key). A person takes the case."""
+
+
+class RecordsChanged(Exception):
+    """An amount changed while the AI was working, so its work is out of date."""
 
 
 class ChatModel(Protocol):
@@ -290,6 +294,7 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 StepSink = Callable[[str, str, dict[str, Any]], None]  # (level, message, details)
+AmountsCheck = Callable[[], Awaitable[bool]]  # True while the amounts are still the ones the AI was given
 
 
 class AIDetective:
@@ -300,19 +305,24 @@ class AIDetective:
         self.max_turns = max_turns
         self.time_limit = time_limit
 
-    async def investigate(self, tx: str, merchant: str | None, amounts: dict[str, str], on_step: StepSink) -> dict[str, Any]:
-        """Returns ``outcome`` (fix | unsure | failed), ``reason``, ``lookups`` and, for a fix, ``suggestion``."""
+    async def investigate(self, tx: str, merchant: str | None, amounts: dict[str, str], on_step: StepSink, still_same: AmountsCheck) -> dict[str, Any]:
+        """Returns ``outcome`` (fix | unsure | failed | changed), ``reason``, ``lookups`` and, for a fix, ``suggestion``.
+
+        ``still_same`` is asked before every AI call, so no request is spent on old amounts.
+        """
         lookups: list[str] = []
         try:
             async with asyncio.timeout(self.time_limit):
-                result = await self._run(tx, merchant, amounts, on_step, lookups)
+                result = await self._run(tx, merchant, amounts, on_step, lookups, still_same)
+        except RecordsChanged:
+            result = {"outcome": "changed", "reason": "the amounts changed while the AI was working"}
         except AIUnavailable as exc:
             result = {"outcome": "failed", "reason": str(exc)}
         except TimeoutError:
             result = {"outcome": "failed", "reason": f"the AI took longer than {self.time_limit:.0f} seconds"}
         return {**result, "lookups": lookups}
 
-    async def _run(self, tx: str, merchant: str | None, amounts: dict[str, str], on_step: StepSink, lookups: list[str]) -> dict[str, Any]:
+    async def _run(self, tx: str, merchant: str | None, amounts: dict[str, str], on_step: StepSink, lookups: list[str], still_same: AmountsCheck) -> dict[str, Any]:
         exact = {s.value: money(amounts[s.value]) for s in STREAM_ORDER}
         notes_read: dict[str, Note] = {}
         listing = "\n".join(f"- {name}: {money_str(value)}" for name, value in exact.items())
@@ -322,6 +332,8 @@ class AIDetective:
         ]
         sent_back = False
         for _ in range(self.max_turns):
+            if not await still_same():
+                raise RecordsChanged
             reply = await self.model.chat(messages, TOOLS)
             calls = reply.get("tool_calls") or []
             messages.append({"role": "assistant", "content": reply.get("content") or "", **({"tool_calls": calls} if calls else {})})
@@ -355,6 +367,8 @@ class AIDetective:
                         problems = check_suggestion(suggestion, exact, notes_read)
                         if not problems:
                             on_step("success", "CHECK passed: the sums add up and every amount is in a note", {"action": "check", "problems": []})
+                            if not await still_same():
+                                raise RecordsChanged
                             checked = await self.checker.check(suggestion.explanations, notes_read)
                             details = {"action": "checker", "answer": checked.answer, "claims": checked.messages}
                             if checked.answer == "yes":

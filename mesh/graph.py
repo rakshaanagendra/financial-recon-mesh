@@ -162,6 +162,13 @@ def route_after_adjudicate_with_ai(state: ReconciliationState) -> str:
     return step
 
 
+def route_after_ask_ai(state: ReconciliationState) -> str:
+    """The amounts changed under the AI: gather everything again, and let the rules go first."""
+    if (state.get("ruling") or {}).get("action") == "recheck":
+        return "investigate"
+    return route_after_adjudicate(state)
+
+
 def route_after_verify(state: ReconciliationState) -> str:
     outcome = (state.get("verification") or {}).get("outcome")
     if outcome == "verified":
@@ -205,7 +212,7 @@ def build_reconciliation_graph(
     if getattr(clearinghouse, "detective", None) is not None:
         graph.add_node("ask_ai", clearinghouse.ask_ai)
         graph.add_conditional_edges("adjudicate", route_after_adjudicate_with_ai, {**after_adjudicate, "ask_ai": "ask_ai"})
-        graph.add_conditional_edges("ask_ai", route_after_adjudicate, {"settle": "settle", "escalate": "escalate"})
+        graph.add_conditional_edges("ask_ai", route_after_ask_ai, {"settle": "settle", "escalate": "escalate", "investigate": "investigate"})
     else:
         graph.add_conditional_edges("adjudicate", route_after_adjudicate, after_adjudicate)
     graph.add_edge("settle", "verify")
@@ -245,6 +252,7 @@ class ReconciliationOrchestrator:
         settle_delay: float = 0.0,
         recursion_limit: int = 2000,
         detective: AIDetective | None = None,
+        ai_quiet_seconds: float = 5.0,
     ):
         self.client = client
         self.bus = bus
@@ -261,6 +269,7 @@ class ReconciliationOrchestrator:
             on_audit_closed=detector.audit_closed if detector else None,
             settle_delay=settle_delay,
             detective=detective,
+            ai_quiet_seconds=ai_quiet_seconds,
         )
         self.checkpointer = InMemorySaver()
         self.graph = build_reconciliation_graph(self.clearinghouse, checkpointer=self.checkpointer, bus=bus)

@@ -134,7 +134,7 @@ simulation engine ─► MCP financial server ─► MCP client (memory | stdio)
   with backoff.
 - **Live, animated dashboard** (Tailwind + Chart.js + hand-rolled SVG) with
   WebSocket push, REST fallbacks, and operator controls.
-- **99 automated tests** spanning the engine, MCP round-trips, detector
+- **104 automated tests** spanning the engine, MCP round-trips, detector
   rules, every settlement scenario (including retry/escalation paths),
   dashboard REST/WebSocket behavior, and a full headless end-to-end pipeline
   run.
@@ -198,7 +198,7 @@ financial-recon-mesh/
 │   ├── app.py                      FastAPI app factory: MeshContext (shared state), REST endpoints, WebSocket
 │                                  telemetry + operator command handling.
 │   └── templates/index.html        Single-page dashboard UI (Tailwind + Chart.js + inline SVG + vanilla JS).
-├── tests/                          99 tests across 8 files (see § Testing).
+├── tests/                          104 tests across 8 files (see § Testing).
 └── logs/                           Not version-controlled (see .gitignore). Populated by `--journal` (JSONL
                                   system ledger events) and ad hoc redirected stdout (e.g. validation_run.log
                                   from a sample run). Safe to delete at any time.
@@ -224,7 +224,7 @@ No API key is needed for the rules-only system: the "payment gateway" and
 The rule book cannot solve a sale whose three amounts all differ. With a Groq key
 set, those cases go to an AI (`openai/gpt-oss-120b`) before a person:
 
-`adjudicate → ask_ai → settle → verify`, or `ask_ai → escalate`.
+`adjudicate → ask_ai → settle → verify`, `ask_ai → escalate`, or `ask_ai → investigate` when an amount changed.
 
 1. The AI chooses what to read: notes on each record, the history, the fees.
    All of its tools only read.
@@ -235,6 +235,12 @@ set, those cases go to an AI (`openai/gpt-oss-120b`) before a person:
    note really say what the first AI claims? It must copy the words that prove it, and
    plain code checks that those words are in the note. A "no" goes back to the first AI.
 5. If either AI is unsure, slow, or unavailable, a person gets the case.
+
+Amounts can change while this happens, so the AI starts only after they have stayed the
+same for 5 seconds, and they are checked again before every AI call and before a fix is
+accepted. After a change the case starts again from `investigate`, so the rules go first;
+if the records now match, it is closed without flagging the shop. After 3 restarts a
+person gets it. Changes that arrive after a person has the case do not restart it.
 
 Each step is published as an `ai_step` event: see the dashboard log, `/api/log`,
 or a `--journal` file. Use `THREE_WAY_CONFLICT` in the dashboard's scenario list to
@@ -260,7 +266,7 @@ python run.py --headless --duration 20 --print-graph
 # Standalone MCP server for any MCP client (e.g. Claude Desktop, an MCP inspector)
 python -m app.mcp_financial_server
 
-# Run the test suite (99 tests, includes a real headless end-to-end run)
+# Run the test suite (104 tests, includes a real headless end-to-end run)
 python -m pytest
 ```
 
@@ -507,7 +513,7 @@ output (`-q`), no cache provider, deprecation/unraisable-exception warnings
 silenced.
 
 ```bash
-python -m pytest            # all 99 tests
+python -m pytest            # all 104 tests
 python -m pytest tests/test_graph.py -v
 ```
 
